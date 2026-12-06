@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { MAX_MODELS } from "../shared/contracts";
+import { inspectBaseUrl } from "../shared/endpoint";
 import { CatalogError, fetchModels, normalizeBaseUrl, parseModels } from "./catalog";
 
 const servers: Server[] = [];
@@ -31,7 +32,12 @@ describe("normalizeBaseUrl", () => {
     [" https://example.test/v1/ ", "https://example.test/v1"],
     ["https://example.test/api/", "https://example.test/api/v1"],
     ["http://127.0.0.1:9090/v1///", "http://127.0.0.1:9090/v1"],
+    ["https://example.test/path@value", "https://example.test/path@value/v1"],
+    ["https://example.test/@org/api/", "https://example.test/@org/api/v1"],
+    ["HTTPS://EXAMPLE.TEST:443/", "https://example.test/v1"],
+    ["https://[2001:DB8::1]:443/gateway///", "https://[2001:db8::1]/gateway/v1"],
   ])("normalizes %s without duplicating the API version", (input, expected) => {
+    expect(inspectBaseUrl(input)).toMatchObject({ valid: true, normalizedBaseUrl: expected });
     expect(normalizeBaseUrl(input)).toBe(expected);
   });
 
@@ -39,8 +45,12 @@ describe("normalizeBaseUrl", () => {
     "", "not-a-url", "ftp://example.test", "https://user:password@example.test",
     "https://example.test?key=secret", "https://example.test#fragment",
     "https://example.test/v1/models", "https://example.test/v1/responses/",
-    "https://example.test/v1/chat/completions",
+    "https://example.test/v1/chat/completions", "https://example.test?", "https://example.test#",
+    "https://example.test/path with spaces", "https://@example.test/path@value", "https://[1::2::3]",
   ])("rejects an invalid or non-base address: %s", (input) => {
+    const inspection = inspectBaseUrl(input);
+    expect(inspection).toMatchObject({ valid: false, normalizedBaseUrl: null });
+    expect(() => normalizeBaseUrl(input)).toThrow(new CatalogError(inspection.error!));
     expect(() => normalizeBaseUrl(input)).toThrow(CatalogError);
   });
 });

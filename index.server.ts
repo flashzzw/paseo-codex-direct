@@ -14,5 +14,10 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.create.before", async ({ request }, { paseo }) => {
     if (request.config.provider === PROVIDER_ID) await service.assertAvailable(paseo.config, request.config.model);
   });
+  server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    if (request.provider === PROVIDER_ID && request.purpose === "interactive" && request.reason === "resume") {
+      await service.assertAvailable(paseo.config);
+    }
+  });
   return async () => { await service.close(); };
 }

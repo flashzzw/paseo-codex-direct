@@ -13,8 +13,8 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 ## 使用
 
 1. 打开 Settings → Plugins → Codex Direct → 供应商与模型。
-2. 填写 API 基础地址和密钥，点击「保存」。地址会按 Paseo 的规则补齐 `/v1`。
-3. 点击「获取模型」。插件仅在这个操作下向 `<BASE_URL>/models` 发送带 Bearer 认证的 GET 请求。
+2. 填写 API 基础地址和密钥，可点击「保存并获取」一步完成保存与模型验证；也可先点击「仅保存」将凭据写入本机，稍后再点击「获取模型」。地址会按 Paseo 的规则自动补齐 `/v1`。
+3. 插件仅在手动获取模型时向 `<BASE_URL>/models` 发送带 Bearer 认证的 GET 请求。
 4. 有效非空列表获取成功后，创建 Agent 时选择「Codex · Direct」及模型。
 
 「获取模型」也会从 daemon 本机的 Codex 模型缓存（`$CODEX_HOME/models_cache.json`，默认 `~/.codex/models_cache.json`）读取思考强度档位和默认值。Paseo 仅为缓存中完整 ID 匹配且有档位数据的模型显示选择器。升级插件后可再次点击「获取模型」，更新已保存的模型目录。
@@ -27,9 +27,10 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 
 - **BASE_URL**：供应商 API 基础地址，例如 `https://api.example.com/v1`。不要包含 `/models`、`/responses` 或 `/chat/completions`；省略 `/v1` 时会自动补上。只能使用 HTTP(S)，不允许内嵌账号、查询参数或片段。
 - **API_KEY**：供应商密钥。已保存时输入框留空表示保持不变；更换 BASE_URL 时必须重新填写，避免把原密钥发送到新地址。保存的密钥不会回显。
-- **保存连接**：校验并清除旧的模型目录，将入口设为「待获取模型」。
-- **获取模型**：手动请求 `<BASE_URL>/models`，成功后启用入口；失败则禁用入口并清空旧列表。
-- **模型列表**：展示已获取的模型，可搜索；第一项为默认模型。
+- **保存并获取模型**：保存凭据并立即请求 `<BASE_URL>/models`，验证成功后直接启用入口。
+- **仅保存连接**：校验并清除旧的模型目录，将入口设为「待获取模型」，暂不发起网络请求。
+- **获取模型 / 重新获取**：手动请求 `<BASE_URL>/models`，成功后启用入口；失败则禁用入口并清空旧列表。
+- **模型列表**：展示已获取的模型并标注默认启动模型，支持复制模型 ID 及在模型较多时按名称筛选。
 
 ## 支持范围
 

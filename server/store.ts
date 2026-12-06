@@ -2,16 +2,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
-import { MAX_MODELS, modelSchema } from "../shared/contracts";
+import { stateFieldsSchema } from "../shared/contracts";
 
-export const stateSchema = z.object({
-  revision: z.string(),
-  baseUrl: z.string(),
+export const stateSchema = stateFieldsSchema.extend({
   apiKey: z.string(),
-  phase: z.enum(["unconfigured", "unverified", "checking", "available", "unavailable"]),
-  checkedAt: z.string().nullable(),
-  error: z.string().nullable(),
-  models: z.array(modelSchema).max(MAX_MODELS),
 });
 export type State = z.output<typeof stateSchema>;
 export interface Store {

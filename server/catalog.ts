@@ -1,24 +1,14 @@
-import { URL } from "node:url";
-import { MAX_MODELS, type Model } from "../shared/contracts";
+import { MAX_MODELS, modelIdSchema, type Model } from "../shared/contracts";
+import { inspectBaseUrl } from "../shared/endpoint";
 
 export class CatalogError extends Error {}
 
 export function normalizeBaseUrl(input: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(input.trim());
-  } catch {
-    throw new CatalogError("BASE_URL 不是有效地址。");
+  const inspection = inspectBaseUrl(input);
+  if (!inspection.valid || !inspection.normalizedBaseUrl) {
+    throw new CatalogError(inspection.error ?? "BASE_URL 不是有效地址。");
   }
-  if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new CatalogError("BASE_URL 必须是 HTTP(S) 地址，不能包含账号、查询参数或片段。");
-  }
-  const pathname = parsed.pathname.replace(/\/+$/, "");
-  if (/\/(models|responses|chat\/completions)$/.test(pathname)) {
-    throw new CatalogError("请填写 API 基础地址，例如 https://example.com/v1，不要包含 /models 或 /responses。");
-  }
-  parsed.pathname = pathname.endsWith("/v1") ? pathname : `${pathname}/v1`;
-  return parsed.toString().replace(/\/$/, "");
+  return inspection.normalizedBaseUrl;
 }
 
 export function parseModels(payload: unknown): Model[] {
@@ -29,10 +19,11 @@ export function parseModels(payload: unknown): Model[] {
   const ids = new Set<string>();
   for (const entry of data) {
     const id = entry && typeof entry === "object" && "id" in entry ? entry.id : undefined;
-    if (typeof id !== "string" || !id.trim() || id.length > 256 || /\s|[\u0000-\u001f\u007f]/.test(id)) {
+    const parsed = modelIdSchema.safeParse(id);
+    if (!parsed.success) {
       throw new CatalogError("模型列表包含无效的模型 ID，未启用供应商。");
     }
-    ids.add(id);
+    ids.add(parsed.data);
   }
   return [...ids].map((id) => ({ id, label: id }));
 }
