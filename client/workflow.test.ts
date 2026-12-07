@@ -1,14 +1,35 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { apiKeyInputSchema, OperationError, saveInputSchema, type ErrorCode, type ErrorKind, type Model, type Status } from "../shared/contracts";
-import { classifyOperationError, deriveConnectionDraft, filterModelCatalog, inspectBaseUrl } from "./workflow";
+import {
+  apiKeyInputSchema,
+  defaultAutoSyncConfig,
+  defaultSyncStatus,
+  OperationError,
+  saveInputSchema,
+  type ErrorCode,
+  type ErrorKind,
+  type Model,
+  type Status,
+} from "../shared/contracts";
+import {
+  classifyOperationError,
+  deriveConnectionDraft,
+  describeSchedulerSummary,
+  filterModelCatalog,
+  formatActiveWindowRange,
+  inspectBaseUrl,
+  validateActiveWindow,
+} from "./workflow";
 
 const INVALID_URL = "BASE_URL 不是有效地址。";
 
 function status(overrides: Partial<Status> = {}): Status {
   return {
     revision: "revision-1", baseUrl: "", phase: "unconfigured", checkedAt: null, error: null,
-    models: [], hasApiKey: false, providerId: "codex-direct", ...overrides,
+    models: [], hasApiKey: false, providerId: "codex-direct",
+    autoSync: defaultAutoSyncConfig(),
+    sync: defaultSyncStatus({ hostTimeZone: "Asia/Shanghai" }),
+    ...overrides,
   };
 }
 
@@ -208,6 +229,7 @@ describe("classifyOperationError", () => {
     ["PROVIDER_CONFLICT", "general"],
     ["CONFIG_FAILED", "general"],
     ["STORAGE_FAILED", "general"],
+    ["INVALID_AUTO_SYNC", "general"],
   ];
 
   it.each(codes)("decodes local and serialized operation errors: %s", (code, kind) => {
@@ -354,6 +376,45 @@ describe("filterModelCatalog", () => {
   it("returns an empty catalog with no default when there are no models", () => {
     expect(filterModelCatalog([], " QUERY ", 0)).toEqual({
       query: "query", totalCount: 0, matchedCount: 0, visibleModels: [], remainingCount: 0, defaultModelId: null,
+    });
+  });
+});
+
+describe("auto-sync workflow helpers", () => {
+  it("validates and formats daytime and cross-midnight active windows", () => {
+    expect(validateActiveWindow({ enabled: false, startHour: 9, endHour: 9 })).toBeNull();
+    expect(validateActiveWindow({ enabled: true, startHour: 9, endHour: 9 })).toContain("不能相同");
+    expect(validateActiveWindow({ enabled: true, startHour: 20, endHour: 2 })).toBeNull();
+
+    expect(formatActiveWindowRange({ enabled: false, startHour: 9, endHour: 23 })).toContain("全天");
+    expect(formatActiveWindowRange({ enabled: true, startHour: 9, endHour: 23 })).toBe("09:00 – 23:00");
+    expect(formatActiveWindowRange({ enabled: true, startHour: 20, endHour: 2 })).toBe("20:00 – 次日 02:00");
+  });
+
+  it("describes scheduler modes including outside_window, open_hook_only, and paused", () => {
+    expect(describeSchedulerSummary(status({
+      autoSync: { ...defaultAutoSyncConfig(), enabled: true, activeWindow: { enabled: true, startHour: 20, endHour: 2 } },
+      sync: { ...defaultSyncStatus({ hostTimeZone: "Asia/Shanghai" }), schedulerMode: "outside_window", nextProbeAt: "2026-12-07T12:00:00.000Z" },
+    }), () => "20:00")).toMatchObject({
+      badge: "休眠中",
+      label: "休眠中（时段外 · 20:00 – 次日 02:00）",
+      tone: "neutral",
+    });
+
+    expect(describeSchedulerSummary(status({
+      phase: "available",
+      autoSync: { ...defaultAutoSyncConfig(), enabled: true, openStrategy: "hook_only" },
+      sync: { ...defaultSyncStatus({ hostTimeZone: "Asia/Shanghai" }), schedulerMode: "open_hook_only" },
+    }))).toMatchObject({
+      badge: "仅 Hook 复查",
+      tone: "success",
+    });
+
+    expect(describeSchedulerSummary(status({
+      sync: { ...defaultSyncStatus({ hostTimeZone: "Asia/Shanghai" }), schedulerMode: "paused", pausedReason: "认证失败" },
+    }))).toMatchObject({
+      badge: "已暂停",
+      tone: "danger",
     });
   });
 });

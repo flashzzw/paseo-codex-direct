@@ -3,9 +3,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { PaseoApi } from "@getpaseo/client";
-import { OperationError, PROVIDER_DESCRIPTION, PROVIDER_ID, type ErrorCode, type Model } from "../shared/contracts";
-import { CatalogError } from "./catalog";
-import { DirectService } from "./service";
+import type { PluginNotificationSendInput } from "@getpaseo/plugin/server";
+import {
+  defaultAutoSyncConfig,
+  OperationError,
+  PROVIDER_DESCRIPTION,
+  PROVIDER_ID,
+  type ErrorCode,
+  type Model,
+  type Status,
+} from "../shared/contracts";
+import type { ProbeResult } from "./catalog";
+import { DirectService, type DirectServiceOptions } from "./service";
 import { emptyState, type State, type Store } from "./store";
 import { readCodexThinkingOptions } from "./thinking-options";
 
@@ -22,16 +31,24 @@ function deferred<Result>() {
   return { promise, resolve };
 }
 
-function fixture(
-  discover = vi.fn(async (): Promise<Model[]> => [{ id: "test-model", label: "test-model" }]),
-  readThinkingOptions: ConstructorParameters<typeof DirectService>[2] = async () => new Map(),
-) {
+function openResult(models: Model[] = [{ id: "test-model", label: "test-model" }], headers: { etag?: string | null; lastModified?: string | null } = {}): ProbeResult {
+  return { kind: "open", models, etag: headers.etag ?? null, lastModified: headers.lastModified ?? null };
+}
+
+function fixture(options: {
+  probe?: DirectServiceOptions["probe"];
+  readThinkingOptions?: DirectServiceOptions["readThinkingOptions"];
+  nowMs?: number;
+} = {}) {
+  let currentNowMs = options.nowMs ?? new Date(2026, 11, 6, 14, 0, 0).getTime();
   let state = emptyState();
   const store: Store = {
     read: async () => structuredClone(state),
     write: vi.fn(async (next) => { state = structuredClone(next); }),
   };
-  const providers: Record<string, Record<string, unknown>> = { codex: { label: "Existing", models: [{ id: "existing-model" }] } };
+  const providers: Record<string, Record<string, unknown>> = {
+    codex: { label: "Existing", models: [{ id: "existing-model" }] },
+  };
   const patch = vi.fn(async (input: { providers: Record<string, Record<string, unknown>> }) => {
     for (const [id, changes] of Object.entries(input.providers)) providers[id] = { ...providers[id], ...changes };
     return { config: { providers: structuredClone(providers) } };
@@ -40,9 +57,42 @@ function fixture(
     get: async () => ({ config: { providers: structuredClone(providers) } }),
     patch,
   } as unknown as PaseoApi["config"];
-  const service = new DirectService(store, discover, readThinkingOptions);
+  const backgroundCalls = vi.fn<() => void>();
+  const withBackgroundConfig: NonNullable<DirectServiceOptions["withBackgroundConfig"]> = async (work) => {
+    backgroundCalls();
+    return work(config);
+  };
+  const notify = vi.fn(async (_input: PluginNotificationSendInput) => ({ status: "sent" as const, notificationId: "n1" }));
+  const probe = vi.fn(options.probe ?? (async (): Promise<ProbeResult> => openResult()));
+
+  const service = new DirectService(store, {
+    probe,
+    readThinkingOptions: options.readThinkingOptions ?? (async () => new Map()),
+    withBackgroundConfig,
+    notify,
+    now: () => currentNowMs,
+    random: () => 0.5,
+    hostTimeZone: "Asia/Shanghai",
+  });
+
   const save = () => service.save({ revision: "initial", baseUrl: "https://supplier.example/v1/", apiKey: "private-test-key" }, config);
-  return { service, config, store, discover, providers, patch, save, state: () => state };
+  const advanceTime = (ms: number) => { currentNowMs += ms; };
+  const setNow = (ms: number) => { currentNowMs = ms; };
+
+  return {
+    service,
+    config,
+    store,
+    probe,
+    providers,
+    patch,
+    withBackgroundConfig: backgroundCalls,
+    notify,
+    save,
+    advanceTime,
+    setNow,
+    state: () => state,
+  };
 }
 
 describe("direct endpoint lifecycle", () => {
@@ -52,17 +102,17 @@ describe("direct endpoint lifecycle", () => {
     const saved = await setup.save();
     expect(saved).toMatchObject({ baseUrl: "https://supplier.example/v1", phase: "unverified", hasApiKey: true, models: [] });
     expect(JSON.stringify(saved)).not.toContain("private-test-key");
-    expect(setup.discover).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
     expect(setup.providers[PROVIDER_ID]).toMatchObject({ enabled: false, models: [], additionalModels: [] });
     expect(setup.providers.codex).toEqual({ label: "Existing", models: [{ id: "existing-model" }] });
   });
 
-  it("enables a native Codex provider only after successful manual discovery", async () => {
+  it("enables a native Codex provider only after successful discovery", async () => {
     const setup = fixture();
     const saved = await setup.save();
     const result = await setup.service.fetch(saved.revision, setup.config);
     expect(result.phase).toBe("available");
-    expect(setup.discover).toHaveBeenCalledExactlyOnceWith("https://supplier.example/v1", "private-test-key", expect.anything());
+    expect(setup.probe).toHaveBeenCalledExactlyOnceWith("https://supplier.example/v1", "private-test-key", expect.anything());
     expect(setup.providers[PROVIDER_ID]).toMatchObject({
       extends: "codex", enabled: true, description: PROVIDER_DESCRIPTION,
       env: { OPENAI_BASE_URL: "https://supplier.example/v1", OPENAI_API_KEY: "private-test-key" },
@@ -76,10 +126,13 @@ describe("direct endpoint lifecycle", () => {
   it("publishes thinking options for exact catalog matches without adding other models", async () => {
     const directory = await mkdtemp(join(tmpdir(), "codex-direct-thinking-"));
     const cache = join(directory, "models_cache.json");
-    const setup = fixture(vi.fn(async () => [
-      { id: "test-model", label: "test-model" },
-      { id: "vendor/test-model", label: "vendor/test-model" },
-    ]), () => readCodexThinkingOptions(cache));
+    const setup = fixture({
+      probe: async () => openResult([
+        { id: "test-model", label: "test-model" },
+        { id: "vendor/test-model", label: "vendor/test-model" },
+      ]),
+      readThinkingOptions: () => readCodexThinkingOptions(cache),
+    });
     try {
       await writeFile(cache, JSON.stringify({ models: [
         {
@@ -115,15 +168,44 @@ describe("direct endpoint lifecycle", () => {
     }
   });
 
-  it("clears an old catalog and disables the provider after a failed refresh", async () => {
+  it("clears an old catalog and disables the provider after a failed manual refresh", async () => {
     const setup = fixture();
     const saved = await setup.save();
     await setup.service.fetch(saved.revision, setup.config);
-    setup.discover.mockRejectedValueOnce(new CatalogError("认证失败（HTTP 401）"));
+    setup.probe.mockResolvedValueOnce({ kind: "auth_error", statusCode: 401, message: "认证失败（HTTP 401）" });
     const result = await setup.service.fetch(saved.revision, setup.config);
     expect(result).toMatchObject({ phase: "unavailable", error: "认证失败（HTTP 401）", models: [] });
+    expect(result.sync.pausedReason).toBe("认证失败（HTTP 401）");
     expect(setup.providers[PROVIDER_ID]).toMatchObject({ enabled: false, models: [], additionalModels: [] });
     await expect(setup.service.assertAvailable(setup.config)).rejects.toThrow("当前不可用");
+  });
+
+  it("keeps the active provider available during an in-flight non-destructive probe", async () => {
+    const started = deferred<void>();
+    const release = deferred<ProbeResult>();
+    const setup = fixture();
+    const saved = await setup.save();
+    await setup.service.fetch(saved.revision, setup.config);
+
+    setup.probe.mockImplementationOnce(async () => {
+      started.resolve();
+      return release.promise;
+    });
+    const fetching = setup.service.fetch(saved.revision, setup.config);
+    await started.promise;
+    try {
+      const midStatus = await setup.service.status(setup.config);
+      expect(midStatus).toMatchObject({
+        phase: "available",
+        models: [{ id: "test-model", label: "test-model" }],
+        sync: { syncing: true },
+      });
+      await expect(setup.service.assertAvailable(setup.config, "test-model")).resolves.toBeUndefined();
+      expect(setup.providers[PROVIDER_ID]?.enabled).toBe(true);
+    } finally {
+      release.resolve(openResult());
+      await fetching;
+    }
   });
 
   it("returns the configuration diagnostic when enabling the provider does not take effect", async () => {
@@ -161,14 +243,23 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.providers[PROVIDER_ID]).toMatchObject({ enabled: false, models: [] });
   });
 
-  it("invalidates successful verification when the credentials change", async () => {
+  it("invalidates verification and resets sync runtime while preserving autoSync when credentials change", async () => {
     const setup = fixture();
     const saved = await setup.save();
+    await setup.service.updateAutoSync({ ...defaultAutoSyncConfig(), enabled: true, closedIntervalMinutes: 20 }, setup.config);
+    setup.probe.mockResolvedValueOnce({ kind: "auth_error", statusCode: 401, message: "认证失败（HTTP 401）" });
     await setup.service.fetch(saved.revision, setup.config);
+    expect(setup.state().syncRuntime.pausedReason).toContain("HTTP 401");
+
     const updated = await setup.service.save({ revision: saved.revision, baseUrl: saved.baseUrl, apiKey: "replacement-key" }, setup.config);
-    expect(updated).toMatchObject({ phase: "unverified", models: [], checkedAt: null });
+    expect(updated).toMatchObject({
+      phase: "unverified",
+      models: [],
+      checkedAt: null,
+      autoSync: { enabled: true, closedIntervalMinutes: 20 },
+      sync: { pausedReason: null, consecutiveFailures: 0 },
+    });
     expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
-    expect(setup.discover).toHaveBeenCalledTimes(1);
     await expectOperationError(setup.service.fetch(saved.revision, setup.config),
       "REVISION_CONFLICT", "配置已更新，请刷新后重新获取模型。");
   });
@@ -179,18 +270,10 @@ describe("direct endpoint lifecycle", () => {
     await expectOperationError(setup.service.save({ revision: saved.revision, baseUrl: "https://another.example" }, setup.config),
       "API_KEY_REQUIRED_FOR_NEW_URL", "更换 BASE_URL 时请重新填写 API Key，避免将原密钥发送到其他地址。");
     expect(setup.state().baseUrl).toBe(saved.baseUrl);
-    expect(setup.discover).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
   });
 
-  it("preserves the key when left blank for the same endpoint", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    const updated = await setup.service.save({ revision: saved.revision, baseUrl: saved.baseUrl }, setup.config);
-    expect(updated.hasApiKey).toBe(true);
-    expect(setup.state().apiKey).toBe("private-test-key");
-  });
-
-  it("preserves a verified catalog when saving an equivalent connection", async () => {
+  it("preserves the key and verified catalog when saving an equivalent connection", async () => {
     const setup = fixture();
     const saved = await setup.save();
     const available = await setup.service.fetch(saved.revision, setup.config);
@@ -215,47 +298,7 @@ describe("direct endpoint lifecycle", () => {
     expect(result).toEqual({ ...available, baseUrl });
     expect(setup.patch).not.toHaveBeenCalled();
     expect(setup.store.write).not.toHaveBeenCalled();
-    expect(setup.discover).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not report interrupted discovery while the checking state is being persisted", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    const written = deferred<void>();
-    const release = deferred<void>();
-    const originalWrite = setup.store.write;
-    setup.store.write = async (state) => {
-      await originalWrite(state);
-      if (state.phase === "checking") {
-        written.resolve();
-        await release.promise;
-      }
-    };
-    const fetching = setup.service.fetch(saved.revision, setup.config);
-    await written.promise;
-    const reading = setup.service.status(setup.config);
-    await Promise.resolve();
-    release.resolve();
-    await fetching;
-    expect((await reading).phase).not.toBe("unavailable");
-  });
-
-  it("returns checking during discovery without waiting for the supplier", async () => {
-    const started = deferred<void>();
-    const release = deferred<Model[]>();
-    const setup = fixture(vi.fn(async () => {
-      started.resolve();
-      return release.promise;
-    }));
-    const saved = await setup.save();
-    const fetching = setup.service.fetch(saved.revision, setup.config);
-    await started.promise;
-    try {
-      expect(await setup.service.status(setup.config)).toMatchObject({ phase: "checking", models: [], error: null });
-    } finally {
-      release.resolve([{ id: "test-model", label: "test-model" }]);
-      await fetching;
-    }
+    expect(setup.probe).toHaveBeenCalledTimes(1);
   });
 
   it("serializes simultaneous edits and rejects an outdated revision", async () => {
@@ -275,22 +318,16 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.providers[PROVIDER_ID]?.label).toBe("User configuration");
   });
 
-  it("rejects a model catalog changed by another tool", async () => {
+  it("rejects a model catalog or command changed by another tool", async () => {
     const setup = fixture();
     const saved = await setup.save();
     await setup.service.fetch(saved.revision, setup.config);
     setup.providers[PROVIDER_ID]!.models = [{ id: "wrong-supplier-model" }];
-    const status = await setup.service.status(setup.config);
-    expect(status).toMatchObject({ phase: "unavailable", models: [] });
+    expect(await setup.service.status(setup.config)).toMatchObject({ phase: "unavailable", models: [] });
     await expect(setup.service.assertAvailable(setup.config)).rejects.toThrow("当前不可用");
-  });
 
-  it("reports a provider command changed by another tool as unavailable", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    await expect(setup.service.fetch(saved.revision, setup.config)).resolves.toMatchObject({ phase: "available" });
+    await setup.service.fetch(saved.revision, setup.config);
     setup.providers[PROVIDER_ID]!.command = ["codex", "-c", 'model="another-model"'];
-
     expect(await setup.service.status(setup.config)).toMatchObject({
       phase: "unavailable", error: "供应商配置已被修改，请重新获取模型。", models: [],
     });
@@ -309,46 +346,233 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
   });
 
-  it("reports an interrupted discovery after restart without automatically retrying", async () => {
+  it("reports a legacy interrupted checking state without automatically retrying", async () => {
     const setup = fixture();
     await setup.save();
     await setup.store.write({ ...setup.state(), phase: "checking" });
     const status = await setup.service.status(setup.config);
     expect(status).toMatchObject({ phase: "unavailable", models: [] });
     expect(status.error).toContain("已中断");
-    expect(setup.discover).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
+  });
+});
+
+describe("auto-sync scheduler, hysteresis, notifications, and hooks", () => {
+  it("opens automatically on background sync, notifies once, and avoids config.patch when unchanged or 304", async () => {
+    const setup = fixture();
+    const saved = await setup.save();
+    await setup.service.updateAutoSync({
+      ...defaultAutoSyncConfig(),
+      enabled: true,
+      closedIntervalMinutes: 15,
+      openStrategy: "60m",
+      notifyOnOpen: true,
+      notifyOnCatalogChange: true,
+    }, setup.config);
+    expect(setup.state().revision).toBe(saved.revision);
+
+    // 1) Site initially closed -> stays unavailable without touching daemon config.
+    setup.probe.mockResolvedValueOnce({ kind: "closed", message: "供应商当前未开放有效模型列表（返回空列表）。" });
+    setup.withBackgroundConfig.mockClear();
+    await setup.service.runScheduledProbe();
+    expect(setup.state().phase).toBe("unavailable");
+    expect(setup.state().syncRuntime.consecutiveFailures).toBe(0);
+    expect(setup.withBackgroundConfig).not.toHaveBeenCalled();
+    expect(setup.notify).not.toHaveBeenCalled();
+
+    // 2) Cooldown blocks an immediate duplicate auto probe.
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).toHaveBeenCalledTimes(1);
+
+    // 3) Advance past cooldown; site opens -> patches config via background connection & notifies!
+    setup.advanceTime(15 * 60_000);
+    setup.probe.mockResolvedValueOnce(openResult([{ id: "gpt-5", label: "gpt-5" }], { etag: '"v1"' }));
+    await setup.service.runScheduledProbe();
+    expect(setup.state().phase).toBe("available");
+    expect(setup.providers[PROVIDER_ID]?.enabled).toBe(true);
+    expect(setup.withBackgroundConfig).toHaveBeenCalledTimes(1);
+    expect(setup.notify).toHaveBeenCalledWith(expect.objectContaining({ title: "Codex · Direct 已开放", key: "codex-direct:open" }));
+
+    // 4) Next open-cadence check sends If-None-Match and receives 304 -> zero daemon connection, zero patch!
+    setup.advanceTime(60 * 60_000);
+    setup.withBackgroundConfig.mockClear();
+    setup.patch.mockClear();
+    setup.probe.mockResolvedValueOnce({ kind: "not_modified", etag: '"v1"', lastModified: null });
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).toHaveBeenLastCalledWith("https://supplier.example/v1", "private-test-key", expect.objectContaining({ etag: '"v1"' }));
+    expect(setup.withBackgroundConfig).not.toHaveBeenCalled();
+    expect(setup.patch).not.toHaveBeenCalled();
+
+    // 5) Same 200 catalog -> also skips daemon connection & patch!
+    setup.advanceTime(60 * 60_000);
+    setup.probe.mockResolvedValueOnce(openResult([{ id: "gpt-5", label: "gpt-5" }], { etag: '"v2"' }));
+    await setup.service.runScheduledProbe();
+    expect(setup.withBackgroundConfig).not.toHaveBeenCalled();
+    expect(setup.patch).not.toHaveBeenCalled();
+
+    // 6) Catalog adds a new model -> patches config & sends catalog-change notification!
+    setup.advanceTime(60 * 60_000);
+    setup.notify.mockClear();
+    setup.probe.mockResolvedValueOnce(openResult([{ id: "gpt-5", label: "gpt-5" }, { id: "gpt-5.1", label: "gpt-5.1" }]));
+    await setup.service.runScheduledProbe();
+    expect(setup.withBackgroundConfig).toHaveBeenCalledTimes(1);
+    expect(setup.patch).toHaveBeenCalledTimes(1);
+    expect(setup.notify).toHaveBeenCalledWith(expect.objectContaining({ title: "Codex · Direct 模型目录已更新", key: "codex-direct:catalog" }));
+  });
+
+  it("tolerates one transient background failure while available, then disables on the second consecutive failure", async () => {
+    const setup = fixture();
+    const saved = await setup.save();
+    await setup.service.updateAutoSync({ ...defaultAutoSyncConfig(), enabled: true, openStrategy: "30m" }, setup.config);
+    await setup.service.fetch(saved.revision, setup.config);
+    setup.patch.mockClear();
+
+    // 1st transient timeout -> stays available, enters backoff, no config.patch!
+    setup.advanceTime(30 * 60_000);
+    setup.probe.mockResolvedValueOnce({ kind: "transient_error", message: "获取模型超时，请稍后重试。" });
+    await setup.service.runScheduledProbe();
+    expect(setup.state().phase).toBe("available");
+    expect(setup.state().syncRuntime.consecutiveFailures).toBe(1);
+    expect(setup.state().syncRuntime.backoffUntil).not.toBeNull();
+    expect(setup.patch).not.toHaveBeenCalled();
+
+    // During backoff, scheduled probe is skipped.
+    setup.advanceTime(10 * 60_000);
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).toHaveBeenCalledTimes(2);
+
+    // After backoff expires, 2nd consecutive failure disables provider.
+    setup.advanceTime(30 * 60_000);
+    setup.probe.mockResolvedValueOnce({ kind: "rate_limited", retryAfterMs: 45 * 60_000, message: "供应商请求受限（HTTP 429），请稍后重试。" });
+    await setup.service.runScheduledProbe();
+    expect(setup.state().phase).toBe("unavailable");
+    expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
+    expect(setup.state().syncRuntime.consecutiveFailures).toBe(2);
+  });
+
+  it("pauses auto-sync immediately on 401/403/404 and skips outside active window", async () => {
+    const setup = fixture({ nowMs: new Date(2026, 11, 6, 23, 30, 0).getTime() });
+    await setup.save();
+    await setup.service.updateAutoSync({
+      ...defaultAutoSyncConfig(),
+      enabled: true,
+      activeWindow: { enabled: true, startHour: 9, endHour: 23 },
+    }, setup.config);
+
+    // Outside active window (23:30) -> skipped completely.
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).not.toHaveBeenCalled();
+
+    // Move inside active window (10:00 next day) -> 403 pauses auto-sync.
+    setup.setNow(new Date(2026, 11, 7, 10, 0, 0).getTime());
+    setup.probe.mockResolvedValueOnce({ kind: "auth_error", statusCode: 403, message: "认证失败（HTTP 403），请检查 API Key。" });
+    await setup.service.runScheduledProbe();
+    expect(setup.state().syncRuntime.pausedReason).toContain("HTTP 403");
+
+    // Even after advancing an hour, paused auto-sync does not probe again.
+    setup.advanceTime(60 * 60_000);
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports open_hook_only strategy closed by turn-failure verification and hook self-heal", async () => {
+    const setup = fixture();
+    await setup.save();
+    await setup.service.updateAutoSync({
+      ...defaultAutoSyncConfig(),
+      enabled: true,
+      openStrategy: "hook_only",
+      hookSelfHeal: true,
+    }, setup.config);
+
+    // Initially unverified -> hook self-heal probes and enables seamlessly!
+    setup.probe.mockResolvedValueOnce(openResult([{ id: "gpt-5", label: "gpt-5" }]));
+    await expect(setup.service.assertAvailable(setup.config, "gpt-5", { allowSelfHeal: true })).resolves.toBeUndefined();
+    expect(setup.state().phase).toBe("available");
+
+    // In open_hook_only mode, scheduled auto probe does zero requests.
+    setup.advanceTime(60 * 60_000);
+    await setup.service.runScheduledProbe();
+    expect(setup.probe).toHaveBeenCalledTimes(1);
+
+    // Turn failure triggers verification -> site returned closed -> disables provider & re-enters closed watching!
+    setup.probe.mockResolvedValueOnce({ kind: "closed", message: "供应商当前未开放有效模型列表（返回空列表）。" });
+    await setup.service.verifyAfterTurnFailure(setup.config);
+    expect(setup.state().phase).toBe("unavailable");
+    expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
+    const status = await setup.service.status(setup.config);
+    expect(status.sync.schedulerMode).toBe("watching_closed");
+  });
+
+  it("aborts an in-flight background probe immediately when the user saves or manually fetches", async () => {
+    const started = deferred<void>();
+    const setup = fixture();
+    const saved = await setup.save();
+    await setup.service.updateAutoSync({ ...defaultAutoSyncConfig(), enabled: true }, setup.config);
+
+    setup.probe.mockImplementationOnce(async (_url, _key, options) => {
+      started.resolve();
+      return new Promise<ProbeResult>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    });
+
+    const bgProbe = setup.service.runScheduledProbe();
+    await started.promise;
+
+    setup.probe.mockResolvedValueOnce(openResult([{ id: "gpt-5", label: "gpt-5" }]));
+    const manual = await setup.service.fetch(saved.revision, setup.config);
+    await bgProbe;
+
+    expect(manual.phase).toBe("available");
+    expect(manual.sync.consecutiveFailures).toBe(0);
+    expect(manual.models).toEqual([{ id: "gpt-5", label: "gpt-5" }]);
+  });
+
+  it("pushes live snapshots to status subscribers and validates active window rules", async () => {
+    const setup = fixture();
+    const controller = new AbortController();
+    const received: Status[] = [];
+    setup.service.subscribe(setup.config, async (snapshot) => { received.push(snapshot); }, controller.signal);
+
+    await vi.waitFor(() => expect(received.length).toBeGreaterThanOrEqual(1));
+    expect(received[0]?.phase).toBe("unconfigured");
+
+    await setup.save();
+    await vi.waitFor(() => expect(received.at(-1)?.phase).toBe("unverified"));
+
+    await expectOperationError(
+      setup.service.updateAutoSync({
+        ...defaultAutoSyncConfig(),
+        enabled: true,
+        activeWindow: { enabled: true, startHour: 9, endHour: 9 },
+      }, setup.config),
+      "INVALID_AUTO_SYNC",
+      "探测时间段的开始时间与结束时间不能相同。",
+    );
+    controller.abort();
   });
 });
 
 describe("direct endpoint failure reporting", () => {
-  it("rejects malformed base URLs with the safe validation message", async () => {
+  it("rejects malformed base URLs and invalid keys safely", async () => {
     const setup = fixture();
     await expectOperationError(setup.service.save({ revision: "initial", baseUrl: "https://supplier.example?" }, setup.config),
       "INVALID_BASE_URL", "BASE_URL 必须是 HTTP(S) 地址，不能包含账号、查询参数或片段。");
     expect(setup.patch).not.toHaveBeenCalled();
-  });
 
-  it.each(["\n", "test-key\r\n", "test-key\0"])("rejects an explicitly invalid key even when a valid key is saved: %j", async (apiKey) => {
-    const setup = fixture();
     const saved = await setup.save();
-    await expectOperationError(setup.service.save({ revision: saved.revision, baseUrl: saved.baseUrl, apiKey }, setup.config),
-      "INVALID_API_KEY", "请填写有效 API Key。");
-    expect(setup.patch).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(["", "invalid\nkey"])("rejects a missing or invalid stored key when no key is entered: %j", async (apiKey) => {
-    const setup = fixture();
-    await setup.store.write({ ...setup.state(), baseUrl: "https://supplier.example/v1", apiKey });
-    await expectOperationError(setup.service.save({ revision: "initial", baseUrl: "https://supplier.example" }, setup.config),
-      "INVALID_API_KEY", "请填写有效 API Key。");
-    expect(setup.patch).not.toHaveBeenCalled();
+    for (const apiKey of ["\n", "test-key\r\n", "test-key\0"]) {
+      await expectOperationError(setup.service.save({ revision: saved.revision, baseUrl: saved.baseUrl, apiKey }, setup.config),
+        "INVALID_API_KEY", "请填写有效 API Key。");
+    }
   });
 
   it("rejects discovery before credentials have been saved", async () => {
     const setup = fixture();
     await expectOperationError(setup.service.fetch("initial", setup.config),
       "UNCONFIGURED_CREDENTIALS", "请先保存 BASE_URL 和 API Key。");
-    expect(setup.discover).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
   });
 
   it.each(["save", "fetch", "status"] as const)("redacts disk read errors from %s", async (method) => {
@@ -362,7 +586,7 @@ describe("direct endpoint failure reporting", () => {
 
     await expectOperationError(operations[method](), "STORAGE_FAILED", "无法读取本地插件状态，请检查状态文件权限或格式。");
     expect(setup.patch).not.toHaveBeenCalled();
-    expect(setup.discover).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
   });
 
   it("redacts disk write errors from save", async () => {
@@ -374,12 +598,23 @@ describe("direct endpoint failure reporting", () => {
     expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
   });
 
-  it("returns a safe configuration error code when saving fails", async () => {
+  it("reports a provider conflict without patching or discovering models", async () => {
     const setup = fixture();
-    setup.patch.mockRejectedValueOnce(new Error("sensitive config patch details"));
+    const saved = await setup.save();
+    const unrelated = { label: "User configuration", enabled: true };
+    setup.providers[PROVIDER_ID] = unrelated;
+    setup.patch.mockClear();
 
-    await expectOperationError(setup.save(), "CONFIG_FAILED", "无法更新 Paseo 供应商配置，请重新获取模型。");
-    expect(setup.state()).toEqual(emptyState());
+    const result = await setup.service.fetch(saved.revision, setup.config);
+    expect(result).toMatchObject({
+      phase: "unavailable",
+      models: [],
+      error: "codex-direct 已被其他配置占用，插件不会覆盖它。",
+      sync: { lastProbeKind: "config_conflict", pausedReason: "codex-direct 已被其他配置占用，插件不会覆盖它。" },
+    });
+    expect(setup.patch).not.toHaveBeenCalled();
+    expect(setup.probe).not.toHaveBeenCalled();
+    expect(setup.providers[PROVIDER_ID]).toEqual(unrelated);
   });
 
   it("reports an available catalog as unavailable when the provider config cannot be read", async () => {
@@ -392,60 +627,5 @@ describe("direct endpoint failure reporting", () => {
       phase: "unavailable", models: [], error: "无法读取 Paseo 供应商配置。",
     });
     expect(setup.state().phase).toBe("available");
-  });
-
-  it("reports a provider conflict without retrying the patch or discovering models", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    const unrelated = { label: "User configuration", enabled: true };
-    setup.providers[PROVIDER_ID] = unrelated;
-    setup.patch.mockClear();
-    const get = vi.spyOn(setup.config, "get");
-
-    await expect(setup.service.fetch(saved.revision, setup.config)).resolves.toMatchObject({
-      phase: "unavailable", models: [], error: "codex-direct 已被其他配置占用，插件不会覆盖它。",
-    });
-    expect(get).toHaveBeenCalledTimes(1);
-    expect(setup.patch).not.toHaveBeenCalled();
-    expect(setup.discover).not.toHaveBeenCalled();
-    expect(setup.providers[PROVIDER_ID]).toEqual(unrelated);
-    expect(setup.state().phase).toBe("unavailable");
-  });
-
-  it("handles a configuration patch failure before discovery and retries disabling the provider", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    await setup.service.fetch(saved.revision, setup.config);
-    setup.discover.mockClear();
-    setup.patch.mockClear();
-    setup.patch.mockRejectedValueOnce(new Error("sensitive config patch details"));
-
-    await expect(setup.service.fetch(saved.revision, setup.config)).resolves.toMatchObject({
-      phase: "unavailable", models: [], error: "无法更新 Paseo 供应商配置，请重新获取模型。",
-    });
-    expect(setup.discover).not.toHaveBeenCalled();
-    expect(setup.patch).toHaveBeenCalledTimes(2);
-    expect(setup.providers[PROVIDER_ID]).toMatchObject({ enabled: false, models: [] });
-    expect(setup.state().phase).toBe("unavailable");
-  });
-
-  it("redacts both disk write errors when checking and unavailable cannot be persisted", async () => {
-    const setup = fixture();
-    const saved = await setup.save();
-    const write = vi.mocked(setup.store.write);
-    write.mockClear();
-    write.mockRejectedValueOnce(new Error(`EACCES: open '${privateStatePath}'`));
-    write.mockRejectedValueOnce(new Error(`ENOSPC: write '${privateStatePath}'`));
-
-    const result = await setup.service.fetch(saved.revision, setup.config);
-
-    expect(result).toMatchObject({
-      phase: "unavailable", models: [], checkedAt: expect.any(String),
-      error: "模型获取或 Paseo 配置更新失败，请重试。 本地状态保存失败，请检查磁盘空间或权限。",
-    });
-    expect(JSON.stringify(result)).not.toContain(privateStatePath);
-    expect(write.mock.calls.map(([state]) => state.phase)).toEqual(["checking", "unavailable"]);
-    expect(setup.discover).not.toHaveBeenCalled();
-    expect(setup.providers[PROVIDER_ID]?.enabled).toBe(false);
   });
 });

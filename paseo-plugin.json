@@ -1,6 +1,7 @@
 {
   "id": "codex-direct",
   "name": "Codex Direct",
-  "description": "Manage a direct Codex provider in Paseo and manually discover its models.",
-  "requirements": { "paseo": ">=0.18.2" }
+  "description": "Manage a direct Codex provider in Paseo with manual and optional low-frequency adaptive model discovery.",
+  "requirements": { "paseo": ">=0.18.2" },
+  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
 }

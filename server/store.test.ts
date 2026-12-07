@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
+import { defaultAutoSyncConfig, defaultSyncRuntime } from "../shared/contracts";
 import { emptyState, FileStore } from "./store";
 
 const directories: string[] = [];
@@ -22,6 +23,27 @@ describe("private persisted state", () => {
       expect((await stat(path)).mode & 0o777).toBe(0o600);
       expect((await stat(join(root, "private"))).mode & 0o777).toBe(0o700);
     }
+  });
+
+  it("upgrades a legacy state file without autoSync or syncRuntime fields", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-direct-test-"));
+    directories.push(root);
+    const path = join(root, "state.json");
+    const legacy = {
+      revision: "legacy-rev",
+      baseUrl: "https://supplier.example/v1",
+      apiKey: "legacy-secret",
+      phase: "available",
+      checkedAt: "2026-12-06T00:00:00.000Z",
+      error: null,
+      models: [{ id: "gpt-5", label: "gpt-5" }],
+    };
+    await writeFile(path, JSON.stringify(legacy));
+    expect(await new FileStore(path).read()).toEqual({
+      ...legacy,
+      autoSync: defaultAutoSyncConfig(),
+      syncRuntime: defaultSyncRuntime(),
+    });
   });
 
   it("does not leak a malformed state document into an error", async () => {

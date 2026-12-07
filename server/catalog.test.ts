@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { MAX_MODELS } from "../shared/contracts";
 import { inspectBaseUrl } from "../shared/endpoint";
-import { CatalogError, fetchModels, normalizeBaseUrl, parseModels } from "./catalog";
+import { CatalogError, fetchModels, normalizeBaseUrl, parseModels, parseRetryAfterMs, probeModels } from "./catalog";
 
 const servers: Server[] = [];
 
@@ -78,6 +78,87 @@ describe("parseModels", () => {
   it("rejects a catalog beyond the model limit", () => {
     expect(() => parseModels({ data: Array.from({ length: MAX_MODELS + 1 }, (_, index) => ({ id: `model-${index}` })) }))
       .toThrow(CatalogError);
+  });
+});
+
+describe("parseRetryAfterMs", () => {
+  it("parses delta seconds and HTTP dates with bounds", () => {
+    const now = Date.UTC(2026, 11, 6, 12, 0, 0);
+    expect(parseRetryAfterMs("120", now)).toBe(120_000);
+    expect(parseRetryAfterMs("5", now)).toBe(60_000);
+    expect(parseRetryAfterMs("999999", now)).toBe(6 * 3_600_000);
+    expect(parseRetryAfterMs("Sun, 06 Dec 2026 12:10:00 GMT", now)).toBe(600_000);
+    expect(parseRetryAfterMs("Sun, 06 Dec 2026 11:00:00 GMT", now)).toBeNull();
+    expect(parseRetryAfterMs("invalid", now)).toBeNull();
+    expect(parseRetryAfterMs(null, now)).toBeNull();
+  });
+});
+
+describe("probeModels", () => {
+  it("classifies open, conditional 304, closed empty array, 429 Retry-After, 401/403/404, and 5xx", async () => {
+    const seenHeaders: Array<{ inm?: string; ims?: string }> = [];
+    let mode = "open";
+    const baseUrl = await serve((request, response) => {
+      seenHeaders.push({
+        inm: typeof request.headers["if-none-match"] === "string" ? request.headers["if-none-match"] : undefined,
+        ims: typeof request.headers["if-modified-since"] === "string" ? request.headers["if-modified-since"] : undefined,
+      });
+      if (mode === "open") {
+        response.writeHead(200, {
+          "Content-Type": "application/json",
+          ETag: '"v1"',
+          "Last-Modified": "Sun, 06 Dec 2026 10:00:00 GMT",
+        });
+        response.end(JSON.stringify({ data: [{ id: "gpt-5" }] }));
+      } else if (mode === "304") {
+        response.writeHead(304, { ETag: '"v1"' });
+        response.end();
+      } else if (mode === "closed") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ data: [] }));
+      } else if (mode === "429") {
+        response.writeHead(429, { "Retry-After": "900" });
+        response.end("slow down");
+      } else if (mode === "401") {
+        response.writeHead(401);
+        response.end("unauthorized");
+      } else if (mode === "503") {
+        response.writeHead(503);
+        response.end("unavailable");
+      }
+    });
+
+    const open = await probeModels(baseUrl, "token");
+    expect(open).toEqual({
+      kind: "open",
+      models: [{ id: "gpt-5", label: "gpt-5" }],
+      etag: '"v1"',
+      lastModified: "Sun, 06 Dec 2026 10:00:00 GMT",
+    });
+
+    mode = "304";
+    const notModified = await probeModels(baseUrl, "token", { etag: '"v1"', lastModified: "Sun, 06 Dec 2026 10:00:00 GMT" });
+    expect(notModified).toEqual({
+      kind: "not_modified",
+      etag: '"v1"',
+      lastModified: "Sun, 06 Dec 2026 10:00:00 GMT",
+    });
+    expect(seenHeaders[1]).toEqual({ inm: '"v1"', ims: "Sun, 06 Dec 2026 10:00:00 GMT" });
+
+    // Unsolicited 304 without conditional request headers is treated as transient error.
+    await expect(probeModels(baseUrl, "token")).resolves.toMatchObject({ kind: "transient_error" });
+
+    mode = "closed";
+    await expect(probeModels(baseUrl, "token")).resolves.toMatchObject({ kind: "closed" });
+
+    mode = "429";
+    await expect(probeModels(baseUrl, "token")).resolves.toMatchObject({ kind: "rate_limited", retryAfterMs: 900_000 });
+
+    mode = "401";
+    await expect(probeModels(baseUrl, "token")).resolves.toMatchObject({ kind: "auth_error", statusCode: 401 });
+
+    mode = "503";
+    await expect(probeModels(baseUrl, "token")).resolves.toMatchObject({ kind: "transient_error" });
   });
 });
 

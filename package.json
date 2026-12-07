@@ -2,7 +2,7 @@
   "name": "paseo-codex-direct",
   "version": "0.1.0",
   "type": "module",
-  "description": "Manage a direct Codex endpoint and manually discover its models in Paseo.",
+  "description": "Manage a direct Codex endpoint with manual and optional low-frequency adaptive model sync in Paseo.",
   "license": "MIT",
   "author": "flashzzw",
   "repository": {
@@ -22,8 +22,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
+  "dependencies": {
+    "@getpaseo/client": "0.18.2"
+  },
   "devDependencies": {
-    "@getpaseo/client": "0.18.2",
     "@getpaseo/plugin": "0.18.2",
     "@tanstack/react-query": "^5.0.0",
     "@types/node": "^24.0.0",

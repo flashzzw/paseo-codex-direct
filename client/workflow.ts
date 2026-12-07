@@ -1,11 +1,24 @@
 import { z } from "zod";
 import {
-  apiKeyInputSchema, ERROR_CODE_KIND, errorCodeSchema, OperationError,
-  type ErrorCode, type ErrorKind, type Model, type SaveInput, type Status,
+  apiKeyInputSchema,
+  CLOSED_INTERVAL_OPTIONS,
+  ERROR_CODE_KIND,
+  errorCodeSchema,
+  OperationError,
+  type ActiveWindowConfig,
+  type ClosedIntervalMinutes,
+  type ErrorCode,
+  type ErrorKind,
+  type Model,
+  type OpenStrategy,
+  type SaveInput,
+  type Status,
 } from "../shared/contracts";
 import { inspectBaseUrl, normalizeSavedBaseUrl, type BaseUrlInspection } from "../shared/endpoint";
 
 export { inspectBaseUrl, type BaseUrlInspection } from "../shared/endpoint";
+
+export type StatusTone = "neutral" | "success" | "warning" | "danger";
 
 export interface ConnectionDraftState {
   readonly baseUrlInspection: BaseUrlInspection;
@@ -41,6 +54,152 @@ export interface FilteredModelCatalog {
   readonly visibleModels: readonly Model[];
   readonly remainingCount: number;
   readonly defaultModelId: string | null;
+}
+
+export interface SchedulerSummary {
+  readonly label: string;
+  readonly hint: string;
+  readonly badge: string;
+  readonly tone: StatusTone;
+}
+
+export const CLOSED_INTERVAL_SELECT_OPTIONS: readonly { label: string; value: `${ClosedIntervalMinutes}` }[] =
+  CLOSED_INTERVAL_OPTIONS.map((minutes) => ({
+    value: `${minutes}` as `${ClosedIntervalMinutes}`,
+    label: minutes === 15 ? `每 ${minutes} 分钟（推荐）` : `每 ${minutes} 分钟`,
+  }));
+
+export const OPEN_STRATEGY_SELECT_OPTIONS: readonly { label: string; value: OpenStrategy }[] = [
+  { value: "30m", label: "每 30 分钟复查" },
+  { value: "60m", label: "每 60 分钟复查（推荐）" },
+  { value: "120m", label: "每 120 分钟复查" },
+  { value: "hook_only", label: "停止定时探测（仅 Hook / 手动复查）" },
+];
+
+export const HOUR_SELECT_OPTIONS: readonly { label: string; value: string }[] = Array.from(
+  { length: 24 },
+  (_, hour) => ({
+    value: String(hour),
+    label: formatHourLabel(hour),
+  }),
+);
+
+export function formatHourLabel(hour: number): string {
+  const clamped = Math.max(0, Math.min(23, Math.trunc(hour)));
+  return `${String(clamped).padStart(2, "0")}:00`;
+}
+
+export function validateActiveWindow(activeWindow: ActiveWindowConfig): string | null {
+  if (activeWindow.enabled && activeWindow.startHour === activeWindow.endHour) {
+    return "探测时间段的开始时间与结束时间不能相同。";
+  }
+  return null;
+}
+
+export function formatActiveWindowRange(activeWindow: ActiveWindowConfig): string {
+  if (!activeWindow.enabled) return "全天（不限制时间段）";
+  if (activeWindow.startHour === activeWindow.endHour) return "无效时间段";
+  const start = formatHourLabel(activeWindow.startHour);
+  const end = formatHourLabel(activeWindow.endHour);
+  return activeWindow.startHour < activeWindow.endHour ? `${start} – ${end}` : `${start} – 次日 ${end}`;
+}
+
+export function describeSchedulerSummary(
+  status: Status,
+  formatTime: (iso: string) => string = (iso) => iso,
+): SchedulerSummary {
+  const { sync, autoSync } = status;
+  const nextText = sync.nextProbeAt ? formatTime(sync.nextProbeAt) : null;
+  const tzNote = `宿主机时区：${sync.hostTimeZone}`;
+
+  if (sync.syncing) {
+    return {
+      label: "正在执行模型目录探测…",
+      hint: status.phase === "available"
+        ? "采用无损探测，期间不影响当前已启用的模型入口。"
+        : "正在向供应商请求 GET /models，不会发送任何推理消息。",
+      badge: "探测中",
+      tone: "warning",
+    };
+  }
+
+  switch (sync.schedulerMode) {
+    case "disabled":
+      return {
+        label: "定时自动探测未开启",
+        hint: autoSync.hookSelfHeal
+          ? "仅通过手动刷新及会话启动/失败时的低频 Hook 校验更新状态。"
+          : "仅在点击「获取模型」或执行命令面板同步时请求供应商接口。",
+        badge: "已关闭",
+        tone: "neutral",
+      };
+    case "unconfigured":
+      return {
+        label: "自动探测待配置",
+        hint: "请先保存 BASE_URL 与 API Key，随后将按设定策略低频探测。",
+        badge: "待配置",
+        tone: "neutral",
+      };
+    case "paused":
+      return {
+        label: "自动探测已熔断暂停",
+        hint: "为避免持续请求无效地址或凭据，已暂停后台轮询；请更新配置或手动重试恢复。",
+        badge: "已暂停",
+        tone: "danger",
+      };
+    case "outside_window":
+      return {
+        label: `休眠中（时段外 · ${formatActiveWindowRange(autoSync.activeWindow)}）`,
+        hint: nextText
+          ? `时段外零请求；下次进入探测时段：${nextText}（${tzNote}）`
+          : `时段外零请求（${tzNote}）。`,
+        badge: "休眠中",
+        tone: "neutral",
+      };
+    case "backing_off":
+      return {
+        label: `异常退避中（连续失败 ${sync.consecutiveFailures} 次）`,
+        hint: nextText
+          ? `遇到限流或临时异常，已指数退避；下次探测：${nextText}`
+          : "遇到限流或临时异常，正在等待退避窗口结束。",
+        badge: "退避中",
+        tone: "warning",
+      };
+    case "open_hook_only":
+      return {
+        label: "已开放 · 定时探测已暂停",
+        hint: autoSync.hookSelfHeal
+          ? "当前模型目录可用；开放期间零后台轮询，仅在会话失败或手动操作时复查。"
+          : "当前模型目录可用；开放期间零后台轮询，需手动同步以检查变更。",
+        badge: "仅 Hook 复查",
+        tone: "success",
+      };
+    case "watching_open": {
+      const intervalLabel = autoSync.openStrategy === "30m"
+        ? "30 分钟"
+        : autoSync.openStrategy === "120m"
+          ? "120 分钟"
+          : "60 分钟";
+      return {
+        label: `已开放 · 低频维持（每 ${intervalLabel}）`,
+        hint: nextText
+          ? `使用条件请求检查变更，下次复查：${nextText}`
+          : "开放后已自动放缓探测频率，仅在目录变化时更新配置。",
+        badge: `每 ${intervalLabel}`,
+        tone: "success",
+      };
+    }
+    case "watching_closed":
+    default:
+      return {
+        label: `等待站点开放（每 ${autoSync.closedIntervalMinutes} 分钟 ±15%）`,
+        hint: nextText
+          ? `仅请求 GET /models，下次探测：${nextText}${autoSync.activeWindow.enabled ? ` · 时段 ${formatActiveWindowRange(autoSync.activeWindow)}` : ""}`
+          : "正在低频等待供应商开放模型列表。",
+        badge: `每 ${autoSync.closedIntervalMinutes} 分钟`,
+        tone: "warning",
+      };
+  }
 }
 
 export function deriveConnectionDraft(status: Status, draft: { baseUrl: string; apiKey: string }): ConnectionDraftState {

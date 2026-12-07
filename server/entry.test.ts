@@ -2,11 +2,27 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import type { PluginRpcContract, RpcInput } from "@getpaseo/plugin";
-import type { PluginHookContext, PluginHookPayload, PluginHookResult, PluginHooks, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { PluginRpcContract, PluginSubscriptionContract, RpcInput } from "@getpaseo/plugin";
+import type {
+  PluginHookContext,
+  PluginHookPayload,
+  PluginHookResult,
+  PluginHooks,
+  PluginServerContext,
+  PluginSessionOpenRequest,
+} from "@getpaseo/plugin/server";
 import { expect, it, onTestFinished, vi } from "vitest";
 import contribute from "../index.server";
-import { fetchRpc, PROVIDER_ID, saveRpc, statusRpc } from "../shared/contracts";
+import {
+  defaultAutoSyncConfig,
+  fetchRpc,
+  PROVIDER_ID,
+  saveRpc,
+  statusRpc,
+  statusSubscription,
+  updateAutoSyncRpc,
+  type Status,
+} from "../shared/contracts";
 
 type ConfigApi = PaseoApi["config"];
 type HookHandlers = {
@@ -48,11 +64,26 @@ async function fixture() {
   const hookContext: PluginHookContext = { paseo, signal: new AbortController().signal };
   const hooks: HookHandlers = {};
   const rpcHandlers = new Map<PluginRpcContract, (input: unknown) => Promise<unknown>>();
+  const subscriptionHandlers = new Map<
+    PluginSubscriptionContract,
+    (input: unknown, push: (event: unknown) => Promise<void>, signal: AbortSignal) => void | Promise<void>
+  >();
+  const notifySend = vi.fn(async () => ({ status: "sent" as const, notificationId: "notif-1" }));
   const unused = () => { throw new Error("Unexpected plugin registration"); };
   const server: PluginServerContext = {
     handle(contract, handler) {
-      if (!("output" in contract)) throw new Error(`Unexpected subscription: ${contract.name}`);
-      rpcHandlers.set(contract, async (input) => handler(contract.input.parse(input), { ...hookContext, push: unused }));
+      if ("output" in contract) {
+        const rpcHandler = handler as (input: unknown, context: { paseo: PaseoApi }) => Promise<unknown>;
+        rpcHandlers.set(contract, async (input) => rpcHandler(contract.input.parse(input), { paseo }));
+        return;
+      }
+      const subHandler = handler as (
+        input: unknown,
+        context: { paseo: PaseoApi; push(event: unknown): Promise<void>; signal: AbortSignal },
+      ) => void | Promise<void>;
+      subscriptionHandlers.set(contract, (input, push, signal) =>
+        subHandler(contract.input.parse(input), { paseo, push, signal }),
+      );
     },
     addHook(name, handler) {
       hooks[name] = handler;
@@ -65,14 +96,28 @@ async function fixture() {
     registerUsageSource: unused,
     registerWorktreeManager: unused,
     registerTunnelProvider: unused,
-    notifications: { send: unused },
+    notifications: { send: notifySend },
   };
   cleanup = contribute(server);
 
-  async function callRpc<Contract extends typeof statusRpc | typeof saveRpc | typeof fetchRpc>(contract: Contract, input: RpcInput<Contract>) {
+  async function callRpc<
+    Contract extends typeof statusRpc | typeof saveRpc | typeof fetchRpc | typeof updateAutoSyncRpc,
+  >(contract: Contract, input: RpcInput<Contract>) {
     const handler = rpcHandlers.get(contract);
     if (!handler) throw new Error(`RPC was not registered: ${contract.name}`);
     return contract.output.parse(await handler(input));
+  }
+
+  function openStatusSubscription() {
+    const handler = subscriptionHandlers.get(statusSubscription);
+    if (!handler) throw new Error("statusSubscription was not registered");
+    const controller = new AbortController();
+    const events: Status[] = [];
+    const result = handler({}, async (event) => {
+      events.push(statusSubscription.event.parse(event));
+    }, controller.signal);
+    expect(result).toBeUndefined();
+    return { events, close: () => controller.abort() };
   }
 
   async function runHook<Name extends keyof PluginHooks>(name: Name, payload: PluginHookPayload<Name>) {
@@ -91,7 +136,7 @@ async function fixture() {
     });
   }
 
-  return { callRpc, runHook, openSession, home };
+  return { callRpc, openStatusSubscription, runHook, openSession, home, notifySend };
 }
 
 it("registers the RPCs and validates the requested model before creating an agent", async () => {
@@ -129,4 +174,57 @@ it("only blocks interactive resumption of an unavailable Codex Direct session", 
   await expect(openSession({ reason: "create" })).resolves.toBeUndefined();
   await expect(openSession({ reason: "import" })).resolves.toBeUndefined();
   await expect(openSession({ provider: "codex" })).resolves.toBeUndefined();
+});
+
+it("streams live status updates and supports updateAutoSync, self-heal, and turn-failure verification", async () => {
+  const { callRpc, openStatusSubscription, runHook, home } = await fixture();
+  const fetchModels = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: "gpt-5" }] }));
+  vi.stubGlobal("fetch", fetchModels);
+
+  const stream = openStatusSubscription();
+  await vi.waitFor(() => expect(stream.events.length).toBeGreaterThanOrEqual(1));
+  expect(stream.events[0]?.phase).toBe("unconfigured");
+
+  const saved = await callRpc(saveRpc, {
+    revision: stream.events[0]!.revision,
+    baseUrl: "https://supplier.example",
+    apiKey: "test-key",
+  });
+  const updated = await callRpc(updateAutoSyncRpc, {
+    ...defaultAutoSyncConfig(),
+    enabled: true,
+    openStrategy: "hook_only",
+    hookSelfHeal: true,
+  });
+  expect(updated.autoSync).toMatchObject({ enabled: true, openStrategy: "hook_only", hookSelfHeal: true });
+  expect(updated.revision).toBe(saved.revision);
+
+  // Creating an agent triggers cooldown-gated hook self-heal when unverified.
+  await expect(runHook("agent.create.before", {
+    request: { config: { provider: PROVIDER_ID, cwd: home, model: "gpt-5" }, workspaceId: null },
+  })).resolves.toBeUndefined();
+  expect((await callRpc(statusRpc, {})).phase).toBe("available");
+
+  // Completed turns or unrelated providers do not trigger extra probes.
+  const callsBefore = fetchModels.mock.calls.length;
+  await runHook("agent.turn.after", {
+    agent: {
+      id: "a1", workspaceId: null, parentAgentId: null, provider: PROVIDER_ID,
+      cwd: home, title: null, background: false, metadata: {},
+    },
+    turnId: "t1",
+    outcome: { kind: "completed" },
+  });
+  await runHook("agent.turn.after", {
+    agent: {
+      id: "a2", workspaceId: null, parentAgentId: null, provider: "codex",
+      cwd: home, title: null, background: false, metadata: {},
+    },
+    turnId: "t2",
+    outcome: { kind: "failed", error: { message: "boom" } },
+  });
+  expect(fetchModels.mock.calls.length).toBe(callsBefore);
+
+  await vi.waitFor(() => expect(stream.events.at(-1)?.phase).toBe("available"));
+  stream.close();
 });

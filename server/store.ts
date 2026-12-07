@@ -2,10 +2,16 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
-import { stateFieldsSchema } from "../shared/contracts";
+import {
+  defaultAutoSyncConfig,
+  defaultSyncRuntime,
+  stateFieldsSchema,
+  syncRuntimeSchema,
+} from "../shared/contracts";
 
 export const stateSchema = stateFieldsSchema.extend({
   apiKey: z.string(),
+  syncRuntime: syncRuntimeSchema.default(defaultSyncRuntime),
 });
 export type State = z.output<typeof stateSchema>;
 export interface Store {
@@ -13,7 +19,17 @@ export interface Store {
   write(state: State): Promise<void>;
 }
 export function emptyState(): State {
-  return { revision: "initial", baseUrl: "", apiKey: "", phase: "unconfigured", checkedAt: null, error: null, models: [] };
+  return {
+    revision: "initial",
+    baseUrl: "",
+    apiKey: "",
+    phase: "unconfigured",
+    checkedAt: null,
+    error: null,
+    models: [],
+    autoSync: defaultAutoSyncConfig(),
+    syncRuntime: defaultSyncRuntime(),
+  };
 }
 
 export class FileStore implements Store {

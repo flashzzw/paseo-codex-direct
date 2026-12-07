@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import {
   SettingsAction,
   SettingsCard,
@@ -9,22 +9,43 @@ import {
   type SettingsInputHandle,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
   copyText,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { fetchRpc, saveRpc, statusRpc, type SaveInput, type Status } from "../shared/contracts";
 import {
+  CLOSED_INTERVAL_OPTIONS,
+  fetchRpc,
+  saveRpc,
+  statusRpc,
+  statusSubscription,
+  updateAutoSyncRpc,
+  type AutoSyncConfig,
+  type ClosedIntervalMinutes,
+  type OpenStrategy,
+  type SaveInput,
+  type Status,
+} from "../shared/contracts";
+import {
+  CLOSED_INTERVAL_SELECT_OPTIONS,
+  HOUR_SELECT_OPTIONS,
+  OPEN_STRATEGY_SELECT_OPTIONS,
   classifyOperationError,
   deriveConnectionDraft,
+  describeSchedulerSummary,
   filterModelCatalog,
+  formatActiveWindowRange,
+  validateActiveWindow,
   type ClassifiedError,
+  type StatusTone,
 } from "./workflow";
 
 const MODEL_PAGE_SIZE = 30;
 const SEARCH_VISIBILITY_THRESHOLD = 5;
+const SUBSCRIPTION_INPUT = {} as const;
 
 type PluginTheme = PluginSurfaceProps["theme"];
-type StatusTone = "neutral" | "success" | "warning" | "danger";
 
 function resolveToneColor(theme: PluginTheme, tone: StatusTone): string {
   if (tone === "success") return theme.colors.statusSuccess;
@@ -33,10 +54,15 @@ function resolveToneColor(theme: PluginTheme, tone: StatusTone): string {
   return theme.colors.foregroundMuted;
 }
 
-function formatCheckedAt(iso: string | null): string | null {
+function formatDateTime(iso: string | null): string | null {
   if (!iso) return null;
   const parsed = new Date(iso);
   return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
+}
+
+function parseClosedInterval(value: string): ClosedIntervalMinutes | null {
+  const num = Number(value);
+  return CLOSED_INTERVAL_OPTIONS.find((option) => option === num) ?? null;
 }
 
 function describeStatusRow(
@@ -51,11 +77,20 @@ function describeStatusRow(
       tone: "warning",
     };
   }
-  if (flags.fetching || status?.phase === "checking") {
+  const syncing = flags.fetching || Boolean(status?.sync.syncing) || status?.phase === "checking";
+  if (syncing && status?.phase === "available") {
+    return {
+      label: "Codex · Direct 已启用（正在复查目录…）",
+      hint: "无损探测进行中，不影响当前可用模型列表与新建会话。",
+      badge: `可用 · ${status.models.length} 个模型`,
+      tone: "success",
+    };
+  }
+  if (syncing) {
     return {
       label: "正在获取模型目录…",
       hint: "正在请求供应商 /models 接口并同步本机思考强度档位。",
-      badge: "验证中",
+      badge: "同步中",
       tone: "warning",
     };
   }
@@ -70,27 +105,29 @@ function describeStatusRow(
     }
     return {
       label: flags.loading ? "正在读取主机配置…" : "等待状态响应…",
-      hint: "不会在后台自动请求供应商接口。",
+      hint: "仅读取本机状态快照，不主动发送推理请求。",
       badge: "读取中",
       tone: "neutral",
     };
   }
 
-  const checkedText = formatCheckedAt(status.checkedAt);
+  const checkedText = formatDateTime(status.checkedAt);
   switch (status.phase) {
     case "available":
       return {
         label: "Codex · Direct 已启用",
         hint: checkedText
-          ? `最近验证：${checkedText} · 不自动轮询或发送付费探测`
-          : "模型目录已就绪；不会自动轮询或发送推理探测。",
+          ? `最近验证：${checkedText} · 仅通过 GET /models 同步，不产生推理计费`
+          : "模型目录已就绪；仅通过 GET /models 同步，不产生推理计费。",
         badge: `可用 · ${status.models.length} 个模型`,
         tone: "success",
       };
     case "unverified":
       return {
         label: "连接已保存，待获取模型",
-        hint: "当前入口暂未启用；请点击「获取模型」完成验证。",
+        hint: status.autoSync.enabled
+          ? "当前入口暂未启用；可点击「获取模型」立即验证，或等待自动探测。"
+          : "当前入口暂未启用；请点击「获取模型」完成验证。",
         badge: "待验证",
         tone: "warning",
       };
@@ -107,7 +144,7 @@ function describeStatusRow(
     default:
       return {
         label: "尚未配置供应商连接",
-        hint: "填写 API 基础地址与密钥后，保存并手动获取模型即可启用。",
+        hint: "填写 API 基础地址与密钥后，保存并获取模型即可启用。",
         badge: "未配置",
         tone: "neutral",
       };
@@ -132,9 +169,10 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
   const statusCall = useRpc(statusRpc);
   const saveCall = useRpc(saveRpc);
   const fetchCall = useRpc(fetchRpc);
+  const updateAutoSyncCall = useRpc(updateAutoSyncRpc);
   const toast = useToast();
   const cache = useQueryClient();
-  const queryKey = ["codex-direct", host.id, "status"];
+  const queryKey = useMemo(() => ["codex-direct", host.id, "status"] as const, [host.id]);
 
   const query = useQuery({
     queryKey,
@@ -149,6 +187,8 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     },
     [cache, queryKey],
   );
+
+  useSubscription(statusSubscription, SUBSCRIPTION_INPUT, updateStatus);
 
   const [pipelineStage, setPipelineStage] = useState<"idle" | "saving" | "fetching">("idle");
   const [syncSignal, setSyncSignal] = useState<{ token: number; status: Status } | null>(null);
@@ -204,6 +244,17 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     },
   });
 
+  const updateAutoSync = useMutation({
+    mutationFn: (input: AutoSyncConfig) => updateAutoSyncCall(input),
+    onSuccess: (next) => {
+      updateStatus(next);
+    },
+    onError: (error) => {
+      const classified = classifyOperationError(error);
+      if (classified) toast.error(classified.message);
+    },
+  });
+
   const resetMutations = useCallback(() => {
     saveOnly.reset();
     discoverOnly.reset();
@@ -223,6 +274,9 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
     loading: query.isLoading,
     loadError: query.isError,
   });
+  const schedulerSummary = status
+    ? describeSchedulerSummary(status, (iso) => formatDateTime(iso) ?? iso)
+    : null;
 
   const handleCopyEndpoint = useCallback(
     async (url: string) => {
@@ -244,7 +298,7 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
   return (
     <View style={{ gap: layout.compact ? 16 : 24 }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-        配置作用于主机「{host.label}」。保存连接并手动获取模型后，新建 Agent 时即可选择 Codex · Direct。
+        配置作用于主机「{host.label}」。保存连接并获取模型后，新建 Agent 时即可选择 Codex · Direct；可按需开启低频自动探测应对不定时开放站点。
       </Text>
 
       <SettingsSection title="服务状态">
@@ -256,6 +310,33 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
           >
             <StatusPill theme={theme} label={statusSummary.badge} tone={statusSummary.tone} />
           </SettingsRow>
+
+          {status && schedulerSummary ? (
+            <SettingsRow
+              label={schedulerSummary.label}
+              hint={schedulerSummary.hint}
+              error={
+                status.sync.pausedReason && status.sync.pausedReason !== status.error
+                  ? status.sync.pausedReason
+                  : null
+              }
+            >
+              <StatusPill theme={theme} label={schedulerSummary.badge} tone={schedulerSummary.tone} />
+            </SettingsRow>
+          ) : null}
+
+          {status?.sync.pausedReason && status.hasApiKey ? (
+            <SettingsAction
+              label="恢复自动探测"
+              hint="确认地址与密钥无误后，立即执行一次手动同步以解除熔断暂停。"
+              actionLabel={discoverOnly.isPending ? "重试中…" : "立即重试"}
+              disabled={busy}
+              onPress={() => {
+                resetMutations();
+                discoverOnly.mutate(status.revision);
+              }}
+            />
+          ) : null}
 
           {status?.baseUrl ? (
             <SettingsRow
@@ -286,7 +367,7 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
 
           <SettingsAction
             label={query.isError ? "重新连接并读取主机状态" : "同步本机最新状态"}
-            hint="多窗口修改配置或重载插件后，可手动刷新状态快照。"
+            hint="状态流会实时同步后台探测进度；多窗口切换或重载插件后也可手动刷新。"
             actionLabel={query.isFetching ? "刷新中…" : "刷新状态"}
             disabled={busy || query.isFetching}
             onPress={handleRefresh}
@@ -328,10 +409,159 @@ function DirectSettingsContent({ host, theme, layout }: PluginSurfaceProps) {
         />
       ) : null}
 
+      {status ? (
+        <AutoSyncSection
+          status={status}
+          disabled={busy || updateAutoSync.isPending}
+          onUpdate={(next) => {
+            updateAutoSync.mutate(next);
+          }}
+        />
+      ) : null}
+
       {status && status.phase === "available" && status.models.length > 0 ? (
         <ModelCatalog theme={theme} models={status.models} />
       ) : null}
     </View>
+  );
+}
+
+function AutoSyncSection({
+  status,
+  disabled,
+  onUpdate,
+}: {
+  status: Status;
+  disabled: boolean;
+  onUpdate(next: AutoSyncConfig): void;
+}) {
+  const { autoSync, sync } = status;
+  const [windowError, setWindowError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWindowError(null);
+  }, [autoSync.activeWindow.enabled, autoSync.activeWindow.startHour, autoSync.activeWindow.endHour]);
+
+  const patchAutoSync = useCallback(
+    (patch: Partial<AutoSyncConfig>) => {
+      const next: AutoSyncConfig = { ...autoSync, ...patch };
+      const err = validateActiveWindow(next.activeWindow);
+      if (err) {
+        setWindowError(err);
+        return;
+      }
+      setWindowError(null);
+      onUpdate(next);
+    },
+    [autoSync, onUpdate],
+  );
+
+  const patchActiveWindow = useCallback(
+    (patch: Partial<AutoSyncConfig["activeWindow"]>) => {
+      patchAutoSync({ activeWindow: { ...autoSync.activeWindow, ...patch } });
+    },
+    [autoSync.activeWindow, patchAutoSync],
+  );
+
+  return (
+    <SettingsSection title="自动同步">
+      <SettingsCard>
+        <SettingsSwitch
+          label="自动探测站点开放状态"
+          hint="在 daemon 后台低频请求 GET /models（支持 ETag/304 条件请求与随机抖动），检测到开放后自动启用 Codex · Direct；不发送任何推理请求。"
+          value={autoSync.enabled}
+          disabled={disabled}
+          onValueChange={(enabled) => patchAutoSync({ enabled })}
+        />
+
+        {autoSync.enabled ? (
+          <>
+            <SettingsSelect<`${ClosedIntervalMinutes}`>
+              label="未开放时探测间隔"
+              hint="站点返回空列表或不可用时的基础检查间隔，附带 ±15% 随机抖动与 5 分钟全局冷却；遇到限流或 5xx 将自动指数退避。"
+              value={`${autoSync.closedIntervalMinutes}`}
+              options={CLOSED_INTERVAL_SELECT_OPTIONS}
+              disabled={disabled}
+              onValueChange={(raw) => {
+                const minutes = parseClosedInterval(raw);
+                if (minutes !== null) patchAutoSync({ closedIntervalMinutes: minutes });
+              }}
+            />
+
+            <SettingsSelect<OpenStrategy>
+              label="检测到开放后自动放缓"
+              hint="入口进入可用状态后切换为更低频率，或完全停止定时轮询仅在会话失败/手动刷新时复查。"
+              value={autoSync.openStrategy}
+              options={OPEN_STRATEGY_SELECT_OPTIONS}
+              disabled={disabled}
+              onValueChange={(openStrategy) => patchAutoSync({ openStrategy })}
+            />
+
+            <SettingsSwitch
+              label="仅在指定时间段探测"
+              hint={`当前：${formatActiveWindowRange(autoSync.activeWindow)}（宿主机时区：${sync.hostTimeZone}）。时段外完全休眠零请求，不影响手动获取。`}
+              value={autoSync.activeWindow.enabled}
+              disabled={disabled}
+              onValueChange={(enabled) => patchActiveWindow({ enabled })}
+            />
+
+            {autoSync.activeWindow.enabled ? (
+              <>
+                <SettingsSelect
+                  label="探测开始时间"
+                  hint="按宿主机本地时间整点生效；开始时间晚于结束时间表示跨午夜时段。"
+                  value={String(autoSync.activeWindow.startHour)}
+                  options={HOUR_SELECT_OPTIONS}
+                  disabled={disabled}
+                  error={windowError}
+                  onValueChange={(raw) => {
+                    const startHour = Number(raw);
+                    if (Number.isInteger(startHour)) patchActiveWindow({ startHour });
+                  }}
+                />
+
+                <SettingsSelect
+                  label="探测结束时间"
+                  hint={`生效范围：${formatActiveWindowRange(autoSync.activeWindow)}（例如 20:00 – 次日 02:00）。`}
+                  value={String(autoSync.activeWindow.endHour)}
+                  options={HOUR_SELECT_OPTIONS}
+                  disabled={disabled}
+                  error={windowError}
+                  onValueChange={(raw) => {
+                    const endHour = Number(raw);
+                    if (Number.isInteger(endHour)) patchActiveWindow({ endHour });
+                  }}
+                />
+              </>
+            ) : null}
+
+            <SettingsSwitch
+              label="开放时发送通知"
+              hint="后台探测发现入口从不可用变为可用时发送 Paseo 通知。"
+              value={autoSync.notifyOnOpen}
+              disabled={disabled}
+              onValueChange={(notifyOnOpen) => patchAutoSync({ notifyOnOpen })}
+            />
+
+            <SettingsSwitch
+              label="模型目录变更时通知"
+              hint="已开放状态下检测到新增或下线模型时发送通知。"
+              value={autoSync.notifyOnCatalogChange}
+              disabled={disabled}
+              onValueChange={(notifyOnCatalogChange) => patchAutoSync({ notifyOnCatalogChange })}
+            />
+          </>
+        ) : null}
+
+        <SettingsSwitch
+          label="会话启动 / 失败时自动校验"
+          hint="创建或恢复会话前若入口不可用，按 5 分钟冷却规则快速复查一次（5 秒超时）；会话失败后静默校验站点是否已关闭。"
+          value={autoSync.hookSelfHeal}
+          disabled={disabled}
+          onValueChange={(hookSelfHeal) => patchAutoSync({ hookSelfHeal })}
+        />
+      </SettingsCard>
+    </SettingsSection>
   );
 }
 
@@ -478,7 +708,7 @@ function ConnectionForm({
               !status.hasApiKey
                 ? "请先填写 API 基础地址与密钥。"
                 : status.phase === "available"
-                  ? "重新请求 /models 并更新思考档位；若失败将清空旧列表并禁用入口。"
+                  ? "立即请求 /models 并更新思考档位（不受探测时段与冷却限制）。"
                   : "向已保存地址发送一次 GET /models 请求；成功后启用 Codex · Direct。"
             }
             actionLabel={
