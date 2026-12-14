@@ -8,10 +8,13 @@ import {
   stateFieldsSchema,
   syncRuntimeSchema,
 } from "../shared/contracts";
+import { publishedModelSchema } from "./catalog-merge";
 
 export const stateSchema = stateFieldsSchema.extend({
   apiKey: z.string(),
   syncRuntime: syncRuntimeSchema.default(defaultSyncRuntime),
+  publishedModels: z.array(publishedModelSchema).optional(),
+  publishedCommandModelId: z.string().nullable().optional(),
 });
 export type State = z.output<typeof stateSchema>;
 export interface Store {

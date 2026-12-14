@@ -318,19 +318,159 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.providers[PROVIDER_ID]?.label).toBe("User configuration");
   });
 
-  it("rejects a model catalog or command changed by another tool", async () => {
+  it("rejects an emptied, malformed, or command-tampered provider config", async () => {
     const setup = fixture();
     const saved = await setup.save();
     await setup.service.fetch(saved.revision, setup.config);
-    setup.providers[PROVIDER_ID]!.models = [{ id: "wrong-supplier-model" }];
+
+    setup.providers[PROVIDER_ID]!.models = [];
     expect(await setup.service.status(setup.config)).toMatchObject({ phase: "unavailable", models: [] });
     await expect(setup.service.assertAvailable(setup.config)).rejects.toThrow("当前不可用");
+
+    await setup.service.fetch(saved.revision, setup.config);
+    setup.providers[PROVIDER_ID]!.models = [{ id: "invalid model id" }];
+    expect(await setup.service.status(setup.config)).toMatchObject({
+      phase: "unavailable", error: "供应商配置已被修改，请重新获取模型。", models: [],
+    });
 
     await setup.service.fetch(saved.revision, setup.config);
     setup.providers[PROVIDER_ID]!.command = ["codex", "-c", 'model="another-model"'];
     expect(await setup.service.status(setup.config)).toMatchObject({
       phase: "unavailable", error: "供应商配置已被修改，请重新获取模型。", models: [],
     });
+  });
+
+  it("accepts models added or edited via Model Sync and preserves them across manual and background syncs", async () => {
+    const customThinking = [
+      { id: "high", label: "High", isDefault: true },
+      { id: "xhigh", label: "Extra High" },
+    ];
+    const setup = fixture({
+      probe: async () => openResult([
+        { id: "remote-a", label: "remote-a" },
+        { id: "remote-b", label: "remote-b" },
+      ]),
+    });
+    const saved = await setup.save();
+    await setup.service.updateAutoSync({ ...defaultAutoSyncConfig(), enabled: true, openStrategy: "60m" }, setup.config);
+    await setup.service.fetch(saved.revision, setup.config);
+
+    // Simulate Model Sync editing remote-a, removing remote-b, and adding custom-gpt as default.
+    setup.providers[PROVIDER_ID]!.models = [
+      {
+        id: "remote-a",
+        label: "Remote A · Direct",
+        description: "via model-sync",
+        isDefault: false,
+        thinkingOptions: customThinking,
+      },
+      {
+        id: "custom-gpt",
+        label: "Custom GPT",
+        description: "manual",
+        isDefault: true,
+        thinkingOptions: customThinking,
+      },
+    ];
+
+    const status = await setup.service.status(setup.config);
+    expect(status.phase).toBe("available");
+    expect(status.models).toEqual([
+      { id: "remote-a", label: "Remote A · Direct" },
+      { id: "custom-gpt", label: "Custom GPT" },
+    ]);
+    await expect(setup.service.assertAvailable(setup.config, "custom-gpt")).resolves.toBeUndefined();
+    await expect(setup.service.assertAvailable(setup.config, "remote-a")).resolves.toBeUndefined();
+    await expect(setup.service.assertAvailable(setup.config, "remote-b")).rejects.toThrow("不在当前供应商列表");
+
+    // Manual refresh when remote adds remote-c keeps custom-gpt, custom metadata, and exclusion of remote-b,
+    // while aligning command to the custom default model.
+    setup.probe.mockResolvedValueOnce(openResult([
+      { id: "remote-a", label: "remote-a" },
+      { id: "remote-b", label: "remote-b" },
+      { id: "remote-c", label: "remote-c" },
+    ]));
+    const refreshed = await setup.service.fetch(saved.revision, setup.config);
+    expect(refreshed.phase).toBe("available");
+    expect(refreshed.models).toEqual([
+      { id: "remote-a", label: "Remote A · Direct" },
+      { id: "custom-gpt", label: "Custom GPT" },
+      { id: "remote-c", label: "remote-c" },
+    ]);
+    expect(setup.providers[PROVIDER_ID]?.command).toEqual(["codex", "-c", 'model="custom-gpt"']);
+    expect(setup.providers[PROVIDER_ID]?.models).toEqual([
+      {
+        id: "remote-a",
+        label: "Remote A · Direct",
+        description: "via model-sync",
+        isDefault: false,
+        thinkingOptions: customThinking,
+      },
+      {
+        id: "custom-gpt",
+        label: "Custom GPT",
+        description: "manual",
+        isDefault: true,
+        thinkingOptions: customThinking,
+      },
+      { id: "remote-c", label: "remote-c", isDefault: false },
+    ]);
+
+    // Switching default model again in Model Sync (even deleting the previous custom default) stays valid.
+    setup.providers[PROVIDER_ID]!.models = [
+      { id: "custom-gpt-2", label: "Custom GPT 2", isDefault: true },
+      { id: "remote-a", label: "Remote A · Direct", isDefault: false, thinkingOptions: customThinking },
+    ];
+    await expect(setup.service.assertAvailable(setup.config, "custom-gpt-2")).resolves.toBeUndefined();
+
+    // Background scheduled probe with unchanged remote catalog skips unnecessary config.patch and keeps custom models.
+    setup.advanceTime(60 * 60_000);
+    setup.patch.mockClear();
+    setup.probe.mockResolvedValueOnce(openResult([
+      { id: "remote-a", label: "remote-a" },
+      { id: "remote-b", label: "remote-b" },
+      { id: "remote-c", label: "remote-c" },
+    ]));
+    await setup.service.runScheduledProbe();
+    expect(setup.patch).not.toHaveBeenCalled();
+    expect(setup.providers[PROVIDER_ID]?.models).toEqual([
+      { id: "custom-gpt-2", label: "Custom GPT 2", isDefault: true },
+      { id: "remote-a", label: "Remote A · Direct", isDefault: false, thinkingOptions: customThinking },
+    ]);
+
+    // Changing credentials still clears custom models so they never leak to another endpoint.
+    await setup.service.save({ revision: saved.revision, baseUrl: "https://another.example/v1", apiKey: "new-key" }, setup.config);
+    expect(setup.providers[PROVIDER_ID]).toMatchObject({ enabled: false, models: [], additionalModels: [] });
+  });
+
+  it("allows custom models during an in-flight probe and when overlaid via additionalModels", async () => {
+    const started = deferred<void>();
+    const release = deferred<ProbeResult>();
+    const setup = fixture();
+    const saved = await setup.save();
+    await setup.service.fetch(saved.revision, setup.config);
+
+    setup.providers[PROVIDER_ID]!.additionalModels = [{ id: "overlay-model", label: "Overlay Model" }];
+    await expect(setup.service.assertAvailable(setup.config, "overlay-model")).resolves.toBeUndefined();
+
+    setup.probe.mockImplementationOnce(async () => {
+      started.resolve();
+      return release.promise;
+    });
+    const fetching = setup.service.fetch(saved.revision, setup.config);
+    await started.promise;
+    try {
+      await expect(setup.service.assertAvailable(setup.config, "overlay-model")).resolves.toBeUndefined();
+    } finally {
+      release.resolve(openResult());
+      await fetching;
+    }
+
+    expect(setup.providers[PROVIDER_ID]?.additionalModels).toEqual([]);
+    expect(setup.providers[PROVIDER_ID]?.models).toEqual([
+      { id: "test-model", label: "test-model", isDefault: true },
+      { id: "overlay-model", label: "Overlay Model", isDefault: false },
+    ]);
   });
 
   it("does not leave the provider enabled if persisting success fails", async () => {

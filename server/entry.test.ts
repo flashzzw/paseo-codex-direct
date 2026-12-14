@@ -136,7 +136,7 @@ async function fixture() {
     });
   }
 
-  return { callRpc, openStatusSubscription, runHook, openSession, home, notifySend };
+  return { callRpc, openStatusSubscription, runHook, openSession, home, notifySend, configApi };
 }
 
 it("registers the RPCs and validates the requested model before creating an agent", async () => {
@@ -227,4 +227,46 @@ it("streams live status updates and supports updateAutoSync, self-heal, and turn
 
   await vi.waitFor(() => expect(stream.events.at(-1)?.phase).toBe("available"));
   stream.close();
+});
+
+it("allows creating and resuming agents with models added via Model Sync and preserves them on refetch", async () => {
+  const { callRpc, runHook, openSession, home, configApi } = await fixture();
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: "remote-model" }] })));
+
+  const initial = await callRpc(statusRpc, {});
+  const saved = await callRpc(saveRpc, { revision: initial.revision, baseUrl: "https://supplier.example", apiKey: "test-key" });
+  await callRpc(fetchRpc, { revision: saved.revision });
+
+  // Simulate Model Sync patching providers["codex-direct"].models with a custom model.
+  const currentProvider = (await configApi.get()).config.providers?.[PROVIDER_ID] as Record<string, unknown>;
+  await configApi.patch({
+    providers: {
+      [PROVIDER_ID]: {
+        ...currentProvider,
+        models: [
+          { id: "remote-model", label: "remote-model", isDefault: true },
+          {
+            id: "custom-via-model-sync",
+            label: "Custom Model",
+            thinkingOptions: [{ id: "high", label: "High", isDefault: true }],
+          },
+        ],
+        additionalModels: [],
+      },
+    },
+  });
+
+  await expect(runHook("agent.create.before", {
+    request: { config: { provider: PROVIDER_ID, cwd: home, model: "custom-via-model-sync" }, workspaceId: null },
+  })).resolves.toBeUndefined();
+  await expect(openSession()).resolves.toBeUndefined();
+
+  const refetched = await callRpc(fetchRpc, { revision: saved.revision });
+  expect(refetched.models).toEqual([
+    { id: "remote-model", label: "remote-model" },
+    { id: "custom-via-model-sync", label: "Custom Model" },
+  ]);
+  await expect(runHook("agent.create.before", {
+    request: { config: { provider: PROVIDER_ID, cwd: home, model: "custom-via-model-sync" }, workspaceId: null },
+  })).resolves.toBeUndefined();
 });

@@ -19,6 +19,17 @@ import {
 import { normalizeSavedBaseUrl } from "../shared/endpoint";
 import { CatalogError, normalizeBaseUrl, probeModels, type ProbeResult } from "./catalog";
 import {
+  buildRemoteBaseModels,
+  expectedCommandForModel,
+  extractEffectiveProviderModels,
+  isAllowedProviderCommand,
+  mergeProviderCatalog,
+  resolveDefaultModelId,
+  sameProviderCatalog,
+  type ProviderModelEntry,
+  type PublishedModel,
+} from "./catalog-merge";
+import {
   MIN_AUTO_PROBE_COOLDOWN_MS,
   OPEN_STRATEGY_MS,
   canRunAutoProbeNow,
@@ -64,11 +75,7 @@ const providerSchema = z.object({
   description: z.string().optional(),
   command: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(),
-  models: z.array(z.object({
-    id: z.string(),
-    isDefault: z.boolean().optional(),
-    thinkingOptions: z.unknown().optional(),
-  })).optional(),
+  models: z.array(z.unknown()).optional(),
   additionalModels: z.array(z.unknown()).optional(),
 });
 type Provider = z.output<typeof providerSchema>;
@@ -104,46 +111,83 @@ function latestProbeTimestamp(state: Pick<State, "checkedAt" | "syncRuntime">): 
   return null;
 }
 
-function expectedCommand(state: State): string[] {
-  return state.models[0] ? ["codex", "-c", `model=${JSON.stringify(state.models[0].id)}`] : ["codex"];
+function toPublicModels(models: readonly Pick<ProviderModelEntry, "id" | "label">[]): Model[] {
+  return models.map((model) => ({ id: model.id, label: model.label }));
 }
 
-function providerConfig(state: State, enabled: boolean, thinkingOptions?: ThinkingOptions) {
+function providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[] = []) {
+  const effectiveModels = enabled ? models.map((model) => ({ ...model })) : [];
+  const defaultModelId = enabled ? resolveDefaultModelId(effectiveModels) : null;
   return {
     extends: "codex" as const,
     label: "Codex · Direct",
     description: PROVIDER_DESCRIPTION,
     enabled,
-    command: expectedCommand(state),
+    command: expectedCommandForModel(defaultModelId),
     env: { OPENAI_BASE_URL: state.baseUrl, OPENAI_API_KEY: state.apiKey },
-    models: enabled ? state.models.map((model, index) => ({
-      ...model,
-      isDefault: index === 0,
-      thinkingOptions: thinkingOptions?.get(model.id),
-    })) : [],
+    models: effectiveModels,
     additionalModels: [],
   };
 }
 
-function matchesProvider(provider: Provider | undefined, state: State): boolean {
-  return Boolean(provider && provider.enabled !== false && provider.extends === "codex" &&
-    JSON.stringify(provider.command) === JSON.stringify(expectedCommand(state)) &&
-    provider.env?.OPENAI_BASE_URL === state.baseUrl && provider.env?.OPENAI_API_KEY === state.apiKey &&
-    JSON.stringify(provider.models?.map((model) => model.id)) === JSON.stringify(state.models.map((model) => model.id)) &&
-    !provider.additionalModels?.length);
+function matchesProviderConnection(provider: Provider | undefined, state: State): boolean {
+  return Boolean(
+    provider
+    && provider.enabled !== false
+    && provider.extends === "codex"
+    && provider.description === PROVIDER_DESCRIPTION
+    && provider.env?.OPENAI_BASE_URL === state.baseUrl
+    && provider.env?.OPENAI_API_KEY === state.apiKey,
+  );
 }
 
-function matchesThinkingOptions(
+function inspectActiveProvider(
   provider: Provider | undefined,
-  expectedModels: ReturnType<typeof providerConfig>["models"],
+  state: State,
+): { valid: true; models: ProviderModelEntry[] } | { valid: false; models: [] } {
+  if (!matchesProviderConnection(provider, state)) {
+    return { valid: false, models: [] };
+  }
+  const extracted = extractEffectiveProviderModels(provider);
+  if (!extracted.ok || extracted.models.length === 0) {
+    return { valid: false, models: [] };
+  }
+  const allowedCommand = isAllowedProviderCommand(provider?.command, [
+    ...extracted.models.map((model) => model.id),
+    state.models[0]?.id,
+    state.publishedModels?.[0]?.id,
+    state.publishedCommandModelId,
+  ]);
+  if (!allowedCommand) {
+    return { valid: false, models: [] };
+  }
+  return { valid: true, models: extracted.models };
+}
+
+function matchesAppliedProvider(
+  provider: Provider | undefined,
+  state: State,
+  expected: ReturnType<typeof providerConfig>,
 ): boolean {
-  if (!provider?.models || provider.models.length !== expectedModels.length) return false;
-  return expectedModels.every((expected, index) => {
-    const actual = provider.models?.[index];
-    return actual?.id === expected.id
-      && Boolean(actual.isDefault) === Boolean(expected.isDefault)
-      && JSON.stringify(actual.thinkingOptions ?? null) === JSON.stringify(expected.thinkingOptions ?? null);
-  });
+  if (!matchesProviderConnection(provider, state)) return false;
+  if (JSON.stringify(provider?.command) !== JSON.stringify(expected.command)) return false;
+  if (provider?.additionalModels?.length) return false;
+  const extracted = extractEffectiveProviderModels(provider);
+  return extracted.ok && sameProviderCatalog(extracted.models, expected.models);
+}
+
+function previousRemoteBaseline(state: State): { previousBase: PublishedModel[]; previousBaseHasThinking: boolean } {
+  if (state.publishedModels !== undefined) {
+    return { previousBase: state.publishedModels, previousBaseHasThinking: true };
+  }
+  return {
+    previousBase: state.models.map((model, index) => ({
+      id: model.id,
+      label: model.label,
+      isDefault: index === 0,
+    })),
+    previousBaseHasThinking: false,
+  };
 }
 
 function baseIntervalMsFor(state: State): number {
@@ -162,10 +206,16 @@ export function publicStatus(
     hostTimeZone: string;
   },
 ): Status {
-  const { apiKey, syncRuntime, ...rest } = state;
+  const {
+    apiKey: _apiKey,
+    syncRuntime,
+    publishedModels: _publishedModels,
+    publishedCommandModelId: _publishedCommandModelId,
+    ...rest
+  } = state;
   return {
     ...rest,
-    hasApiKey: Boolean(apiKey),
+    hasApiKey: Boolean(state.apiKey),
     providerId: PROVIDER_ID,
     sync: {
       syncing: runtimeView.syncing,
@@ -422,24 +472,28 @@ export class DirectService {
     config: ConfigApi,
     state: State,
     enabled: boolean,
-    thinkingOptions?: ThinkingOptions,
+    models?: readonly ProviderModelEntry[],
   ): Promise<void> {
     const current = await this.readProvider(config);
     if (current && current.description !== PROVIDER_DESCRIPTION) {
       throw new ConfigError("codex-direct 已被其他配置占用，插件不会覆盖它。", "PROVIDER_CONFLICT");
     }
-    const resolvedThinking = enabled ? (thinkingOptions ?? await this.readThinkingOptions()) : undefined;
-    const nextProvider = providerConfig(state, enabled, resolvedThinking);
+    const nextModels = enabled
+      ? (models ?? buildRemoteBaseModels(state.models, await this.readThinkingOptions()))
+      : [];
+    const nextProvider = providerConfig(state, enabled, nextModels);
     try {
       await config.patch({ providers: { [PROVIDER_ID]: nextProvider } });
     } catch {
       throw new ConfigError("无法更新 Paseo 供应商配置，请重新获取模型。");
     }
     const applied = await this.readProvider(config);
-    if (enabled ? !matchesProvider(applied, state) : applied?.enabled !== false) {
+    if (enabled ? !matchesAppliedProvider(applied, state, nextProvider) : applied?.enabled !== false) {
       throw new ConfigError("Paseo 配置未按预期生效，请检查是否有其他插件在修改该供应商。");
     }
-    this.lastAppliedFingerprint = enabled ? JSON.stringify(nextProvider) : undefined;
+    if (!enabled) {
+      this.lastAppliedFingerprint = undefined;
+    }
   }
 
   private async withConfig<Result>(
@@ -465,9 +519,24 @@ export class DirectService {
 
   status(config: ConfigApi): Promise<Status> {
     if (this.syncingSnapshot) {
-      return Promise.resolve(publicStatus(this.syncingSnapshot, this.computeRuntimeView(this.syncingSnapshot, true)));
+      return this.statusFromSyncingSnapshot(this.syncingSnapshot, config);
     }
     return this.queue(() => this.readStatus(config));
+  }
+
+  private async statusFromSyncingSnapshot(snapshot: State, config: ConfigApi): Promise<Status> {
+    if (snapshot.phase === "available") {
+      try {
+        const inspection = inspectActiveProvider(await this.readProvider(config), snapshot);
+        if (inspection.valid) {
+          const visibleState: State = { ...snapshot, models: toPublicModels(inspection.models) };
+          return publicStatus(visibleState, this.computeRuntimeView(snapshot, true));
+        }
+      } catch {
+        // Fall back to the in-memory snapshot during an in-flight non-destructive probe.
+      }
+    }
+    return publicStatus(snapshot, this.computeRuntimeView(snapshot, true));
   }
 
   private async readStatus(config: ConfigApi): Promise<Status> {
@@ -483,7 +552,8 @@ export class DirectService {
     }
     if (state.phase === "available") {
       try {
-        if (!matchesProvider(await this.readProvider(config), state)) {
+        const inspection = inspectActiveProvider(await this.readProvider(config), state);
+        if (!inspection.valid) {
           const drifted: State = {
             ...state,
             phase: "unavailable",
@@ -492,6 +562,8 @@ export class DirectService {
           };
           return publicStatus(drifted, this.computeRuntimeView(drifted, false));
         }
+        const effectiveState: State = { ...state, models: toPublicModels(inspection.models) };
+        return publicStatus(effectiveState, this.computeRuntimeView(state, false));
       } catch (error) {
         const failed: State = {
           ...state,
@@ -539,6 +611,8 @@ export class DirectService {
         checkedAt: null,
         error: null,
         models: [],
+        publishedModels: undefined,
+        publishedCommandModelId: undefined,
         autoSync: current.autoSync,
         syncRuntime: defaultSyncRuntime(),
       };
@@ -658,6 +732,7 @@ export class DirectService {
     this.notifySubscribers();
 
     let nextState: State = initial;
+    let visibleModels: Model[] | undefined;
     try {
       const probeResult = await this.probe(initial.baseUrl, initial.apiKey, {
         signal: probeController.signal,
@@ -675,7 +750,9 @@ export class DirectService {
           { kind: "transient_error", cancelled: true, message: "获取已取消，请重新获取模型。" },
         );
       } else {
-        nextState = await this.applyProbeOutcome(initial, source, options.config, probeResult);
+        const applied = await this.applyProbeOutcome(initial, source, options.config, probeResult);
+        nextState = applied.state;
+        visibleModels = applied.visibleModels;
       }
     } catch (error) {
       if (source !== "manual" && probeController.signal.aborted && !this.lifetime.signal.aborted) {
@@ -699,7 +776,8 @@ export class DirectService {
       this.notifySubscribers();
     }
 
-    return publicStatus(nextState, this.computeRuntimeView(nextState, false));
+    const returnedState = visibleModels ? { ...nextState, models: visibleModels } : nextState;
+    return publicStatus(returnedState, this.computeRuntimeView(nextState, false));
   }
 
   private canExecuteNonManualProbe(source: Exclude<ProbeSource, "manual">, state: State, nowMs: number): boolean {
@@ -738,6 +816,8 @@ export class DirectService {
           ...initial,
           phase: "unavailable",
           models: [],
+          publishedModels: undefined,
+          publishedCommandModelId: undefined,
           checkedAt: new Date(nowMs).toISOString(),
           error: message,
           syncRuntime: {
@@ -769,7 +849,7 @@ export class DirectService {
     source: ProbeSource,
     providedConfig: ConfigApi | undefined,
     result: ProbeResult,
-  ): Promise<State> {
+  ): Promise<{ state: State; visibleModels?: Model[] }> {
     const nowIso = new Date(this.now()).toISOString();
     const lastAutoProbeAt = source === "manual" ? initial.syncRuntime.lastAutoProbeAt : nowIso;
 
@@ -790,14 +870,17 @@ export class DirectService {
         },
       };
       await this.persistSafely(next);
-      return next;
+      return { state: next };
     }
 
     if (result.kind === "open") {
+      const thinkingOptions = await this.readThinkingOptions();
+      const nextBase = buildRemoteBaseModels(result.models, thinkingOptions);
       const next: State = {
         ...initial,
         phase: "available",
         models: result.models,
+        publishedModels: nextBase,
         checkedAt: nowIso,
         error: null,
         syncRuntime: {
@@ -811,29 +894,45 @@ export class DirectService {
         },
       };
 
-      const thinkingOptions = await this.readThinkingOptions();
-      const nextProvider = providerConfig(next, true, thinkingOptions);
-      const nextFingerprint = JSON.stringify(nextProvider);
+      const baseFingerprint = JSON.stringify({ baseUrl: next.baseUrl, apiKey: next.apiKey, nextBase });
       const needsConfigSync = source === "manual"
         || initial.phase !== "available"
         || !sameModels(initial.models, result.models)
-        || this.lastAppliedFingerprint !== nextFingerprint;
+        || this.lastAppliedFingerprint !== baseFingerprint;
 
       let enabledApplied = false;
+      let visibleModels: Model[] | undefined;
       if (needsConfigSync) {
         try {
           await this.withConfig(providedConfig, async (config) => {
-            if (source !== "manual" && initial.phase === "available") {
-              const current = await this.readProvider(config);
-              if (current && current.description !== PROVIDER_DESCRIPTION) {
-                throw new ConfigError("codex-direct 已被其他配置占用，插件不会覆盖它。", "PROVIDER_CONFLICT");
-              }
-              if (matchesProvider(current, next) && matchesThinkingOptions(current, nextProvider.models)) {
-                this.lastAppliedFingerprint = nextFingerprint;
-                return;
+            const current = await this.readProvider(config);
+            if (current && current.description !== PROVIDER_DESCRIPTION) {
+              throw new ConfigError("codex-direct 已被其他配置占用，插件不会覆盖它。", "PROVIDER_CONFLICT");
+            }
+
+            let mergedModels: ProviderModelEntry[] = nextBase;
+            if (initial.phase === "available" && matchesProviderConnection(current, initial)) {
+              const extracted = extractEffectiveProviderModels(current);
+              if (extracted.ok && extracted.models.length > 0) {
+                const { previousBase, previousBaseHasThinking } = previousRemoteBaseline(initial);
+                mergedModels = mergeProviderCatalog({
+                  previousBase,
+                  previousBaseHasThinking,
+                  currentLive: extracted.models,
+                  nextBase,
+                });
               }
             }
-            await this.apply(config, next, true, thinkingOptions);
+
+            const nextProvider = providerConfig(next, true, mergedModels);
+            visibleModels = toPublicModels(nextProvider.models);
+            next.publishedCommandModelId = resolveDefaultModelId(nextProvider.models);
+            if (source !== "manual" && initial.phase === "available" && matchesAppliedProvider(current, next, nextProvider)) {
+              this.lastAppliedFingerprint = baseFingerprint;
+              return;
+            }
+            await this.apply(config, next, true, mergedModels);
+            this.lastAppliedFingerprint = baseFingerprint;
             enabledApplied = true;
           });
         } catch (error) {
@@ -842,6 +941,8 @@ export class DirectService {
               ...initial,
               phase: "unavailable",
               models: [],
+              publishedModels: undefined,
+              publishedCommandModelId: undefined,
               checkedAt: nowIso,
               error: error.message,
               syncRuntime: {
@@ -855,10 +956,12 @@ export class DirectService {
               },
             };
             await this.persistSafely(conflictState);
-            return conflictState;
+            return { state: conflictState };
           }
           const message = error instanceof ConfigError ? error.message : "无法更新 Paseo 供应商配置，请重新获取模型。";
-          return this.handleProbeFailure(initial, source, providedConfig, { kind: "transient_error", message });
+          return {
+            state: await this.handleProbeFailure(initial, source, providedConfig, { kind: "transient_error", message }),
+          };
         }
       }
 
@@ -870,6 +973,8 @@ export class DirectService {
           ...initial,
           phase: "unavailable",
           models: [],
+          publishedModels: undefined,
+          publishedCommandModelId: undefined,
           checkedAt: nowIso,
           error: "模型获取或 Paseo 配置更新失败，请重试。",
           syncRuntime: {
@@ -888,11 +993,11 @@ export class DirectService {
           }
         }
         await this.persistSafely(failedState);
-        return failedState;
+        return { state: failedState };
       }
 
       this.maybeNotifyOnOpen(initial, next, source);
-      return next;
+      return { state: next, visibleModels };
     }
 
     if (result.kind === "closed") {
@@ -900,6 +1005,8 @@ export class DirectService {
         ...initial,
         phase: "unavailable",
         models: [],
+        publishedModels: undefined,
+        publishedCommandModelId: undefined,
         checkedAt: nowIso,
         error: result.message,
         syncRuntime: {
@@ -916,7 +1023,7 @@ export class DirectService {
         await this.disableSafely(next, providedConfig);
       }
       await this.persistSafely(next);
-      return next;
+      return { state: next };
     }
 
     if (result.kind === "auth_error") {
@@ -924,6 +1031,8 @@ export class DirectService {
         ...initial,
         phase: "unavailable",
         models: [],
+        publishedModels: undefined,
+        publishedCommandModelId: undefined,
         checkedAt: nowIso,
         error: result.message,
         syncRuntime: {
@@ -940,10 +1049,10 @@ export class DirectService {
         await this.disableSafely(next, providedConfig);
       }
       await this.persistSafely(next);
-      return next;
+      return { state: next };
     }
 
-    return this.handleProbeFailure(initial, source, providedConfig, result);
+    return { state: await this.handleProbeFailure(initial, source, providedConfig, result) };
   }
 
   private async handleProbeFailure(
@@ -985,6 +1094,8 @@ export class DirectService {
       ...initial,
       phase: "unavailable",
       models: [],
+      publishedModels: undefined,
+      publishedCommandModelId: undefined,
       checkedAt: nowIso,
       error: result.message,
       syncRuntime: {
