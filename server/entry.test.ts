@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import type { PluginRpcContract, PluginSubscriptionContract, RpcInput } from "@getpaseo/plugin";
+import type { PluginRpcContract, PluginSubscriptionContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   PluginHookContext,
   PluginHookPayload,
@@ -15,6 +15,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import contribute from "../index.server";
 import {
   defaultAutoSyncConfig,
+  catalogRefreshRpc,
   fetchRpc,
   PROVIDER_ID,
   saveRpc,
@@ -103,11 +104,11 @@ async function fixture() {
   cleanup = contribute(server);
 
   async function callRpc<
-    Contract extends typeof statusRpc | typeof saveRpc | typeof fetchRpc | typeof updateAutoSyncRpc,
+    Contract extends typeof statusRpc | typeof saveRpc | typeof fetchRpc | typeof updateAutoSyncRpc | typeof catalogRefreshRpc,
   >(contract: Contract, input: RpcInput<Contract>) {
     const handler = rpcHandlers.get(contract);
     if (!handler) throw new Error(`RPC was not registered: ${contract.name}`);
-    return contract.output.parse(await handler(input));
+    return contract.output.parse(await handler(input)) as RpcOutput<Contract>;
   }
 
   function openStatusSubscription() {
@@ -161,6 +162,26 @@ it("registers the RPCs and validates the requested model before creating an agen
   await expect(createAgent("test-model")).resolves.toBeUndefined();
   await expect(createAgent("missing-model")).rejects.toThrow("所选模型不在当前供应商列表中，请重新选择。");
   await expect(openSession()).resolves.toBeUndefined();
+});
+
+it("lets Model Sync refresh the upstream without receiving credentials, including recovery", async () => {
+  const { callRpc } = await fixture();
+  let available = false;
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_url, input) => {
+    expect(input?.headers).toMatchObject({
+      Authorization: "Bearer test-key", "x-openai-actor-authorization": "local-image-extension",
+    });
+    return available ? Response.json({ data: [{ id: "gpt-6.1-sol" }] }) : new Response(null, { status: 401 });
+  }));
+  const initial = await callRpc(statusRpc, {});
+  await callRpc(saveRpc, { revision: initial.revision, baseUrl: "https://supplier.example", apiKey: "test-key" });
+  const down = await callRpc(catalogRefreshRpc, {});
+  expect(down).toMatchObject({ available: false, models: [] });
+  expect(JSON.stringify(down)).not.toContain("test-key");
+  available = true;
+  await expect(callRpc(catalogRefreshRpc, {})).resolves.toEqual({
+    available: true, error: null, models: [{ id: "gpt-6.1-sol", label: "gpt-6.1-sol" }],
+  });
 });
 
 it("only blocks interactive resumption of an unavailable Codex Direct session", async () => {

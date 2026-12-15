@@ -19,7 +19,9 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 
 要补录 `/models` 未返回的 ID，或者编辑、删除、隐藏和恢复模型，请进入 **Model Sync → Codex · Direct → 当前目录**。Model Sync 保存编辑规则，Codex Direct 将应用规则后的目录发布到 Paseo 和 Codex。上游重新开放或目录刷新后，仍会应用这些规则。
 
-「获取模型」和后台自动探测也会从 daemon 本机的 Codex 模型缓存（`$CODEX_HOME/models_cache.json`，默认 `~/.codex/models_cache.json`）读取 ID 完全匹配的思考强度档位和默认值。可通过 Model Sync 补充档位。
+Model Sync 中的「立即刷新」会调用 Direct 的上游探测，即使入口暂时不可用也能重试；后台探测仍由 Direct 调度。默认模型在 Model Sync 的模型编辑器中选择，审查模型可单独选择，或跟随默认模型。首次目录包含 `gpt-6.1-sol` 时优先使用它；已有手动选择保持不变，补录模型不代表上游支持该模型。
+
+「获取模型」和后台自动探测也会从 daemon 本机的 Codex 模型缓存（`$CODEX_HOME/models_cache.json`，默认 `~/.codex/models_cache.json`）读取 ID 完全匹配的思考强度档位和默认值。生成 Codex 目录时保留该模型的原生指令和能力字段。Model Sync 从 models.dev 导入的上下文/输入上限、文本/图片输入模态可覆盖对应字段；价格、输出上限、工具和附件标记保留在 Model Sync，不映射成 Codex 不支持的配置。没有原生指令的模型使用最小编码助手指令。
 
 保存凭据修改后状态为「待获取模型」。手动获取失败、站点显式返回空列表或认证失败（`401`/`403`/`404`）会将供应商设为不可用并清空旧模型列表；后台探测对已开放入口提供无损探测与一次瞬时故障防抖（连续两次网络/限流/5xx 失败才禁用）。禁用影响新建和恢复会话，不会停止已经运行的 Agent。
 
@@ -30,7 +32,11 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 首次成功获取模型后，插件生成 `$CODEX_HOME/codex-direct.config.toml` 和 `$CODEX_HOME/codex-direct.models.json`。默认目录是 `~/.codex`。现有 `config.toml` 和其他 Profile 的文件由各自的配置入口管理。
 
 - **Codex CLI** 使用 `codex --profile codex-direct`。Codex 在主 `config.toml` 上叠加独立的 Profile。直接从终端启动时，需在该进程的环境中提供 `CODEX_DIRECT_API_KEY`。
-- **Paseo** 启动 Codex app-server 时，用 `-c` 覆盖供应商、模型目录及默认模型。Codex 继续从相同的 `CODEX_HOME` 加载未被启动参数覆盖的主配置。
+- **Paseo** 直接启动本机 Codex app-server，用 `-c` 覆盖同一组渠道配置。支持保留 `codex.exe`、`codex.cmd` 或 Codex 的绝对可执行路径。Codex 继续从相同的 `CODEX_HOME` 加载未被启动参数覆盖的主配置。
+
+两种入口均设置 `model_provider = "OpenAI"`、所选 `model` / `review_model`、`web_search = "live"`、工作区沙箱网络访问、`api_key_model_discovery` / `image_generation` / `goals` 和单会话子线程上限 `1`。渠道使用 Responses API、`<BASE_URL>/models` 和 `x-openai-actor-authorization: local-image-extension`；密钥仍通过 `CODEX_DIRECT_API_KEY` 传递，不写入 Profile 或命令参数。原生目录将所选默认模型排在第一位并使用递增优先级。
+
+旧会话使用的 `codex-direct` Codex 供应商别名继续保留。主配置中的其他供应商定义不会被删除；Codex 对同名供应商采用字段合并，未显式覆盖的字段仍可继承。配置同名供应商的额外请求头等字段时需考虑这一原生合并规则。
 
 ## 设置项
 
@@ -61,10 +67,10 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 
 ## 数据访问与保存位置
 
-- **网络**：手动同步、可选后台定时探测与冷却保护下的 Hook 校验均只向 `<BASE_URL>/models` 发送 `GET` 请求，携带 `Authorization: Bearer <API_KEY>`（已开放后台复查时附带条件缓存头）。超时 15 秒（Hook 启动自愈 5 秒），不跟随重定向，响应上限 1 MiB、1000 项。
+- **网络**：手动同步、可选后台定时探测与冷却保护下的 Hook 校验均只向 `<BASE_URL>/models` 发送 `GET` 请求，携带 `Authorization: Bearer <API_KEY>` 和上述 actor 请求头（已开放后台复查时附带条件缓存头）。超时 15 秒（Hook 启动自愈 5 秒），不跟随重定向，响应上限 1 MiB、1000 项。
 - **状态文件**：`BASE_URL`、`API_KEY`、自动同步偏好、调度运行态与模型目录保存在 daemon 本机的 `$PASEO_HOME/plugin-data/codex-direct/state.json`。默认 `PASEO_HOME` 为 `~/.paseo`；文件权限为 `0600`，目录权限为 `0700`（POSIX）。
 - **Paseo 配置**：地址写入 `codex-direct` 的启动参数，密钥通过该 provider 的 `CODEX_DIRECT_API_KEY` 环境变量传递。目录无变化时跳过配置写入。插件 RPC 状态只返回 `hasApiKey`。
-- **本机读取**：读取 `$CODEX_HOME/models_cache.json`（默认 `~/.codex/models_cache.json`）中的思考强度档位，不回写该文件。
+- **本机读取**：读取 `$CODEX_HOME/models_cache.json`（默认 `~/.codex/models_cache.json`）中的模型指令、能力和思考强度档位，不回写该文件。
 - 独立管理 `agents.providers.codex-direct`，保留其他 provider。移除插件不会删除已写入的 provider；如需移除入口，先在 Paseo 中禁用 `codex-direct`。
 
 ## 实现说明
@@ -72,6 +78,7 @@ paseo plugin add git:flashzzw/paseo-codex-direct
 - 更换地址必须重新填写密钥；不会自动把旧密钥转发到新地址。
 - 并发保存使用 revision 检查；其他窗口的旧配置不能覆盖新的配置。用户主动保存或手动获取会立即中断进行中的后台探测，不阻塞操作。
 - 支持联动的 Model Sync 版本以保存的规则为准。缺少联动接口时，Codex Direct 会继续从上游获取目录，并沿用三方合并保留既有的 Paseo 模型调整。
+- 两个插件配套升级时先更新 Model Sync，再更新 Direct。目录解析优先使用 `model-sync.resolve-codex-direct-catalog-v2`，仅在方法不存在时回退 v1；旧接口仍可传递模型列表，但独立审查模型和能力字段需两端均支持新契约。
 
 ## 本地开发
 

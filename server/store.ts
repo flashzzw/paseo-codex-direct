@@ -15,6 +15,7 @@ export const stateSchema = stateFieldsSchema.extend({
   syncRuntime: syncRuntimeSchema.default(defaultSyncRuntime),
   publishedModels: z.array(publishedModelSchema).optional(),
   publishedCommandModelId: z.string().nullable().optional(),
+  reviewModelId: z.string().optional(),
 });
 export type State = z.output<typeof stateSchema>;
 export interface Store {

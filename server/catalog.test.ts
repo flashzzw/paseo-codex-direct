@@ -164,9 +164,12 @@ describe("probeModels", () => {
 
 describe("fetchModels", () => {
   it("uses the provider's GET /v1/models endpoint with bearer authentication", async () => {
-    const requests: Array<{ method?: string; path?: string; authorization?: string; accept?: string }> = [];
+    const requests: Array<{ method?: string; path?: string; authorization?: string; accept?: string; actor?: string | string[] }> = [];
     const baseUrl = await serve((request, response) => {
-      requests.push({ method: request.method, path: request.url, authorization: request.headers.authorization, accept: request.headers.accept });
+      requests.push({
+        method: request.method, path: request.url, authorization: request.headers.authorization,
+        accept: request.headers.accept, actor: request.headers["x-openai-actor-authorization"],
+      });
       response.setHeader("Content-Type", "application/json");
       response.end(JSON.stringify({ data: [{ id: "gpt-local" }, { id: "gpt-local" }, { id: "another-model" }] }));
     });
@@ -177,6 +180,7 @@ describe("fetchModels", () => {
     ]);
     expect(requests).toEqual([{
       method: "GET", path: "/gateway/v1/models", authorization: "Bearer local-test-key", accept: "application/json",
+      actor: "local-image-extension",
     }]);
   });
 

@@ -54,6 +54,19 @@ describe("isAllowedProviderCommand", () => {
     expect(isAllowedProviderCommand(["other-cli", "-c", 'model="gpt-6.3-astra"'], ["gpt-6.3-astra"])).toBe(false);
     expect(isAllowedProviderCommand(undefined, ["gpt-6.3-astra"])).toBe(false);
   });
+
+  it("accepts native Codex paths without treating an arbitrary executable as Codex", () => {
+    for (const executable of ["codex.exe", "C:\\Program Files\\Codex\\codex.exe", "/opt/codex/bin/codex"]) {
+      expect(isAllowedProviderCommand(expectedCommandForModel("sol", [], "review", executable), ["sol"], [], "review")).toBe(true);
+    }
+    expect(isAllowedProviderCommand(expectedCommandForModel("sol", [], undefined, "/tmp/other"), ["sol"])).toBe(false);
+  });
+});
+
+it("prefers the requested initial model when upstream provides it", () => {
+  expect(resolveDefaultModelId(buildRemoteBaseModels([
+    { id: "first", label: "First" }, { id: "gpt-6.1-sol", label: "Sol" },
+  ]))).toBe("gpt-6.1-sol");
 });
 
 describe("mergeProviderCatalog", () => {

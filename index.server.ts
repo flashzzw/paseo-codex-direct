@@ -4,6 +4,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   PROVIDER_ID,
   applyModelSyncCatalogRpc,
+  catalogRefreshRpc,
   fetchRpc,
   saveRpc,
   statusRpc,
@@ -31,6 +32,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(statusRpc, async (_input, { paseo }) => service.status(paseo.config));
   server.handle(saveRpc, async (input, { paseo }) => service.save(input, paseo.config));
   server.handle(fetchRpc, async (input, { paseo }) => service.fetch(input.revision, paseo.config));
+  server.handle(catalogRefreshRpc, async (_input, { paseo }) => {
+    const current = await service.status(paseo.config);
+    const refreshed = await service.fetch(current.revision, paseo.config);
+    return { available: refreshed.phase === "available", error: refreshed.error, models: refreshed.models };
+  });
   server.handle(applyModelSyncCatalogRpc, async (_input, { paseo }) => ({ changed: await service.applyModelSyncCatalog(paseo.config) }));
   server.handle(updateAutoSyncRpc, async (input, { paseo }) => service.updateAutoSync(input, paseo.config));
   server.handle(statusSubscription, (_input, { paseo, push, signal }) => {

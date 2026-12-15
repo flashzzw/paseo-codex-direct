@@ -20,6 +20,7 @@ import { normalizeSavedBaseUrl } from "../shared/endpoint";
 import { CatalogError, normalizeBaseUrl, probeModels, type ProbeResult } from "./catalog";
 import {
   buildRemoteBaseModels,
+  codexExecutable,
   expectedCommandForModel,
   extractEffectiveProviderModels,
   isAllowedProviderCommand,
@@ -42,6 +43,7 @@ import {
 import type { State, Store } from "./store";
 import { PROFILE_API_KEY, type CodexProfile } from "./profile";
 import { readCodexThinkingOptions, type ThinkingOptions } from "./thinking-options";
+import type { ResolvedCatalog } from "./model-sync";
 
 export type ConfigApi = PaseoApi["config"];
 export type ProbeFn = (
@@ -54,7 +56,7 @@ export type NotifyFn = (input: PluginNotificationSendInput) => Promise<unknown>;
 
 export interface DirectServiceOptions {
   profile?: Pick<CodexProfile, "write"> & Partial<Pick<CodexProfile, "launchArgs">>;
-  resolveModels?: (models: readonly ProviderModelEntry[]) => Promise<ProviderModelEntry[] | null>;
+  resolveModels?: (models: readonly ProviderModelEntry[]) => Promise<ProviderModelEntry[] | ResolvedCatalog | null>;
   probe?: ProbeFn;
   readThinkingOptions?: () => Promise<ThinkingOptions>;
   withBackgroundConfig?: WithBackgroundConfigFn;
@@ -118,15 +120,17 @@ function toPublicModels(models: readonly Pick<ProviderModelEntry, "id" | "label"
   return models.map((model) => ({ id: model.id, label: model.label }));
 }
 
-function providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[], profileArgs?: readonly string[]) {
-  const effectiveModels = enabled ? models.map((model) => ({ ...model })) : [];
+function providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[], profileArgs?: readonly string[], executable?: string) {
+  // Capability metadata belongs to Model Sync and the Codex catalog. Paseo's
+  // provider schema only supports picker fields and can discard other fields.
+  const effectiveModels = enabled ? models.map(({ metadata: _metadata, ...model }) => model) : [];
   const defaultModelId = enabled ? resolveDefaultModelId(effectiveModels) : null;
   return {
     extends: "codex" as const,
     label: "Codex · Direct",
     description: PROVIDER_DESCRIPTION,
     enabled,
-    command: expectedCommandForModel(defaultModelId, profileArgs),
+    command: expectedCommandForModel(defaultModelId, profileArgs, state.reviewModelId, executable),
     env: { [PROFILE_API_KEY]: state.apiKey },
     models: effectiveModels,
     additionalModels: [],
@@ -166,7 +170,7 @@ function inspectActiveProvider(
     state.models[0]?.id,
     state.publishedModels?.[0]?.id,
     state.publishedCommandModelId,
-  ], profileArgs);
+  ], profileArgs, state.reviewModelId);
   if (!allowedCommand) {
     return { valid: false, models: [] };
   }
@@ -220,6 +224,7 @@ export function publicStatus(
     syncRuntime,
     publishedModels: _publishedModels,
     publishedCommandModelId: _publishedCommandModelId,
+    reviewModelId: _reviewModelId,
     ...rest
   } = state;
   return {
@@ -497,7 +502,7 @@ export class DirectService {
     const nextModels = enabled
       ? (models ?? buildRemoteBaseModels(state.models, await this.readThinkingOptions()))
       : [];
-    const nextProvider = this.providerConfig(state, enabled, nextModels);
+    const nextProvider = this.providerConfig(state, enabled, nextModels, current?.command);
     if (enabled) await this.writeProfile(state, nextModels);
     try {
       await config.patch({ providers: { [PROVIDER_ID]: nextProvider } });
@@ -513,14 +518,14 @@ export class DirectService {
     }
   }
 
-  private providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[]) {
-    return providerConfig(state, enabled, models, this.profile?.launchArgs?.(state.baseUrl));
+  private providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[], command?: readonly string[]) {
+    return providerConfig(state, enabled, models, this.profile?.launchArgs?.(state.baseUrl), codexExecutable(command));
   }
 
   private async writeProfile(state: State, models: readonly ProviderModelEntry[]): Promise<void> {
     if (!this.profile) return;
     try {
-      await this.profile.write(state.baseUrl, models);
+      await this.profile.write(state.baseUrl, models, state.reviewModelId);
     } catch (error) {
       const message = error instanceof Error && error.message.includes("已存在且由用户管理")
         ? error.message
@@ -529,17 +534,22 @@ export class DirectService {
     }
   }
 
-  private async resolveEffectiveModels(baseline: readonly ProviderModelEntry[]): Promise<ProviderModelEntry[] | null> {
-    let resolved: ProviderModelEntry[] | null;
+  private async resolveEffectiveModels(baseline: readonly ProviderModelEntry[]): Promise<{ models: ProviderModelEntry[]; reviewModelId?: string } | null> {
+    let resolved: ProviderModelEntry[] | ResolvedCatalog | null;
     try {
       resolved = await this.resolveModels?.(baseline) ?? null;
     } catch {
       throw new ConfigError("无法从 Model Sync 读取模型目录，请检查插件状态和模型设置后重试。");
     }
-    if (resolved?.length === 0) {
+    const catalog: { models: ProviderModelEntry[]; reviewModelId?: string } | null =
+      Array.isArray(resolved) ? { models: resolved } : resolved;
+    if (catalog?.models.length === 0) {
       throw new ConfigError("Model Sync 的规则隐藏了所有模型，请保留至少一个模型。");
     }
-    return resolved;
+    if (catalog?.reviewModelId && !catalog.models.some((model) => model.id === catalog.reviewModelId)) {
+      throw new ConfigError("Model Sync 的审查模型不在当前目录中，请选择可用模型或跟随默认模型。");
+    }
+    return catalog;
   }
 
   private async publishCachedCatalog(state: State, config: ConfigApi, requireModelSync: boolean): Promise<boolean> {
@@ -549,13 +559,16 @@ export class DirectService {
     const resolved = await this.resolveEffectiveModels(baseline);
     if (requireModelSync && !resolved) throw new ConfigError("Model Sync 的模型目录接口不可用。");
     const existing = extractEffectiveProviderModels(current);
-    const models = resolved ?? (existing.ok && existing.models.length ? existing.models : baseline);
-    const expected = this.providerConfig(state, true, models);
+    const models = resolved?.models ?? (existing.ok && existing.models.length ? existing.models : baseline);
+    const next = { ...state, reviewModelId: resolved ? resolved.reviewModelId : state.reviewModelId };
+    const expected = this.providerConfig(next, true, models, current?.command);
     if (matchesAppliedProvider(current, state, expected)) {
-      await this.writeProfile(state, models);
+      await this.writeProfile(next, models);
+      if (next.reviewModelId !== state.reviewModelId) await this.writeState(next);
       return false;
     }
-    await this.apply(config, state, true, models);
+    await this.apply(config, next, true, models);
+    if (next.reviewModelId !== state.reviewModelId) await this.writeState(next);
     this.notifySubscribers();
     return true;
   }
@@ -982,7 +995,8 @@ export class DirectService {
             }
 
             const resolved = await this.resolveEffectiveModels(nextBase);
-            let mergedModels: ProviderModelEntry[] = resolved ?? nextBase;
+            let mergedModels: ProviderModelEntry[] = resolved?.models ?? nextBase;
+            next.reviewModelId = resolved?.reviewModelId;
             if (!resolved && initial.phase === "available" &&
               (matchesProviderConnection(current, initial) || matchesLegacyProviderConnection(current, initial))) {
               const extracted = extractEffectiveProviderModels(current);
@@ -997,7 +1011,7 @@ export class DirectService {
               }
             }
 
-            const nextProvider = this.providerConfig(next, true, mergedModels);
+            const nextProvider = this.providerConfig(next, true, mergedModels, current?.command);
             visibleModels = toPublicModels(nextProvider.models);
             next.publishedCommandModelId = resolveDefaultModelId(nextProvider.models);
             if (source !== "manual" && initial.phase === "available" && matchesAppliedProvider(current, next, nextProvider)) {

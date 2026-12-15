@@ -54,6 +54,16 @@ export const modelSchema = z.object({
   label: z.string().min(1).max(256),
 });
 
+export const catalogRefreshRpc = defineRpc({
+  name: "codex-direct.catalog-refresh-v1",
+  input: z.object({}).strict(),
+  output: z.object({
+    available: z.boolean(),
+    error: z.string().nullable(),
+    models: z.array(modelSchema),
+  }),
+});
+
 export const closedIntervalMinutesSchema = z.union([
   z.literal(10),
   z.literal(15),

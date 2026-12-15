@@ -1,5 +1,6 @@
 import { MAX_MODELS, modelIdSchema, type Model } from "../shared/contracts";
 import { inspectBaseUrl } from "../shared/endpoint";
+import { CHANNEL_HTTP_HEADERS } from "../shared/channel";
 
 const MAXIMUM_RESPONSE_BYTES = 1024 * 1024;
 const MIN_RETRY_AFTER_MS = 60_000;
@@ -90,6 +91,7 @@ export async function probeModels(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     Accept: "application/json",
+    ...CHANNEL_HTTP_HEADERS,
   };
   if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
   if (ifModifiedSince) headers["If-Modified-Since"] = ifModifiedSince;

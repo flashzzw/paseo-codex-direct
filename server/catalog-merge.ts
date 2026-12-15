@@ -1,6 +1,8 @@
 import { z } from "zod";
-import { MAX_MODELS, modelIdSchema, PROVIDER_ID, type Model } from "../shared/contracts";
+import { MAX_MODELS, modelIdSchema, type Model } from "../shared/contracts";
 import type { ThinkingOptions } from "./thinking-options";
+import { CODEX_PROVIDER_ID, INITIAL_MODEL_ID } from "../shared/channel";
+import { modelMetadataSchema } from "../shared/model-metadata";
 
 export interface ProviderModelEntry {
   id: string;
@@ -16,6 +18,7 @@ export const publishedModelSchema = z.object({
   label: z.string().min(1).max(256),
   isDefault: z.boolean().optional(),
   thinkingOptions: z.unknown().optional(),
+  metadata: modelMetadataSchema.optional(),
 });
 
 export type PublishedModel = z.output<typeof publishedModelSchema>;
@@ -26,6 +29,7 @@ const rawProviderModelSchema = z.object({
   description: z.string().optional(),
   isDefault: z.boolean().optional(),
   thinkingOptions: z.unknown().optional(),
+  metadata: modelMetadataSchema.optional(),
 }).passthrough();
 
 function cloneValue<Value>(value: Value): Value {
@@ -129,12 +133,13 @@ export function buildRemoteBaseModels(
   models: readonly Model[],
   thinkingOptions?: ThinkingOptions,
 ): PublishedModel[] {
-  return models.map((model, index) => {
+  const defaultId = models.find((model) => model.id === INITIAL_MODEL_ID)?.id ?? models[0]?.id;
+  return models.map((model) => {
     const thinking = thinkingOptions?.get(model.id);
     return {
       id: model.id,
       label: model.label,
-      isDefault: index === 0,
+      isDefault: model.id === defaultId,
       ...(thinking !== undefined ? { thinkingOptions: cloneValue(thinking) } : {}),
     };
   });
@@ -144,15 +149,23 @@ export function resolveDefaultModelId(models: readonly Pick<ProviderModelEntry, 
   return models.find((model) => model.isDefault === true)?.id ?? models[0]?.id ?? null;
 }
 
-export function expectedCommandForModel(modelId: string | null | undefined, profileArgs: readonly string[] = []): string[] {
-  const command = ["codex", "-c", `model_provider=${JSON.stringify(PROVIDER_ID)}`, ...profileArgs];
-  return modelId ? [...command, "-c", `model=${JSON.stringify(modelId)}`] : command;
+export function expectedCommandForModel(
+  modelId: string | null | undefined, profileArgs: readonly string[] = [], reviewModelId?: string, executable = "codex",
+): string[] {
+  const command = [executable, "-c", `model_provider=${JSON.stringify(CODEX_PROVIDER_ID)}`, ...profileArgs];
+  return modelId ? [...command, "-c", `model=${JSON.stringify(modelId)}`, "-c", `review_model=${JSON.stringify(reviewModelId ?? modelId)}`] : command;
+}
+
+export function codexExecutable(command: readonly string[] | undefined): string {
+  const executable = command?.[0];
+  return executable && /^codex(?:\.exe|\.cmd)?$/i.test(executable.split(/[\\/]/).at(-1) ?? "") ? executable : "codex";
 }
 
 export function isAllowedProviderCommand(
   command: readonly string[] | undefined,
   allowedDefaultModelIds: readonly (string | null | undefined)[],
   profileArgs?: readonly string[],
+  reviewModelId?: string,
 ): boolean {
   if (!command) return false;
   const candidates = new Set<string>();
@@ -160,10 +173,10 @@ export function isAllowedProviderCommand(
     if (id) candidates.add(id);
   }
   if (candidates.size === 0) {
-    return deepEqual(command, expectedCommandForModel(null, profileArgs));
+    return deepEqual(command, expectedCommandForModel(null, profileArgs, reviewModelId, codexExecutable(command)));
   }
   for (const id of candidates) {
-    if (deepEqual(command, expectedCommandForModel(id, profileArgs))) {
+    if (deepEqual(command, expectedCommandForModel(id, profileArgs, reviewModelId, codexExecutable(command)))) {
       return true;
     }
   }

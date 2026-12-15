@@ -114,7 +114,7 @@ it("publishes Model Sync edits from the saved upstream catalog and retains them 
   await setup.service.fetch(saved.revision, setup.config);
   transform = () => [manual];
   expect(await setup.service.applyModelSyncCatalog(setup.config)).toBe(true);
-  expect(writeProfile).toHaveBeenLastCalledWith("https://supplier.example/v1", [manual]);
+  expect(writeProfile).toHaveBeenLastCalledWith("https://supplier.example/v1", [manual], undefined);
   expect((await setup.service.status(setup.config)).models.map(({ id }) => id)).toEqual(["unlisted"]);
   const down = await setup.service.fetch(saved.revision, setup.config);
   expect(down.phase).toBe("unavailable");
@@ -123,6 +123,34 @@ it("publishes Model Sync edits from the saved upstream catalog and retains them 
   transform = (models) => [...models];
   expect(await setup.service.applyModelSyncCatalog(setup.config)).toBe(true);
   expect((await setup.service.status(setup.config)).models.map(({ id }) => id)).toEqual(["listed"]);
+});
+
+it("publishes capabilities and review selection to Codex while preserving a native executable", async () => {
+  const metadata = { contextLimit: 200000, modalitiesInput: ["text"] };
+  const models = [
+    { id: "primary", label: "Primary", isDefault: true, metadata },
+    { id: "reviewer", label: "Reviewer" },
+  ];
+  let reviewModelId: string | undefined = "reviewer";
+  const write = vi.fn(async () => undefined);
+  const setup = fixture({
+    resolveModels: async () => ({ models, reviewModelId }),
+    profile: { write },
+  });
+  const saved = await setup.save();
+  const executable = "C:\\Program Files\\Codex\\codex.exe";
+  (setup.providers[PROVIDER_ID]!.command as string[])[0] = executable;
+  await setup.service.fetch(saved.revision, setup.config);
+  expect(write).toHaveBeenLastCalledWith("https://supplier.example/v1", models, "reviewer");
+  expect(setup.providers[PROVIDER_ID]?.command).toEqual([
+    executable, "-c", 'model_provider="OpenAI"', "-c", 'model="primary"', "-c", 'review_model="reviewer"',
+  ]);
+  expect((setup.providers[PROVIDER_ID]?.models as Record<string, unknown>[])[0]).not.toHaveProperty("metadata");
+  await expect(setup.service.assertAvailable(setup.config, "primary")).resolves.toBeUndefined();
+  reviewModelId = undefined;
+  await setup.service.applyModelSyncCatalog(setup.config);
+  expect(setup.providers[PROVIDER_ID]?.command).toContain('review_model="primary"');
+  await expect(setup.service.assertAvailable(setup.config, "primary")).resolves.toBeUndefined();
 });
 
 describe("direct endpoint lifecycle", () => {
@@ -146,7 +174,7 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.providers[PROVIDER_ID]).toMatchObject({
       extends: "codex", enabled: true, description: PROVIDER_DESCRIPTION,
       env: { CODEX_DIRECT_API_KEY: "private-test-key" },
-      command: ["codex", "-c", 'model_provider="codex-direct"', "-c", 'model="test-model"'],
+      command: ["codex", "-c", 'model_provider="OpenAI"', "-c", 'model="test-model"', "-c", 'review_model="test-model"'],
       models: [{ id: "test-model", label: "test-model", isDefault: true }], additionalModels: [],
     });
     await expect(setup.service.assertAvailable(setup.config, "test-model")).resolves.toBeUndefined();
@@ -427,7 +455,7 @@ describe("direct endpoint lifecycle", () => {
       { id: "custom-gpt", label: "Custom GPT" },
       { id: "remote-c", label: "remote-c" },
     ]);
-    expect(setup.providers[PROVIDER_ID]?.command).toEqual(["codex", "-c", 'model_provider="codex-direct"', "-c", 'model="custom-gpt"']);
+    expect(setup.providers[PROVIDER_ID]?.command).toEqual(["codex", "-c", 'model_provider="OpenAI"', "-c", 'model="custom-gpt"', "-c", 'review_model="custom-gpt"']);
     expect(setup.providers[PROVIDER_ID]?.models).toEqual([
       {
         id: "remote-a",
