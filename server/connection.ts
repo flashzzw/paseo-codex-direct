@@ -60,7 +60,10 @@ export function localConnectionTarget(listen: string): string {
 }
 
 /** Short-lived local SDK connection used only when a background sync needs to patch Paseo config. */
-export async function withLocalPaseo<T>(home: string, work: (paseo: PaseoApi) => Promise<T>): Promise<T> {
+export async function withLocalPaseo<T>(
+  home: string,
+  work: (paseo: PaseoApi, client: ReturnType<typeof createHostClient>) => Promise<T>,
+): Promise<T> {
   let client: ReturnType<typeof createHostClient> | undefined;
   try {
     const lockPath = join(home, "paseo.pid");
@@ -100,7 +103,7 @@ export async function withLocalPaseo<T>(home: string, work: (paseo: PaseoApi) =>
   }
 
   try {
-    return await work(createPaseoApi(client));
+    return await work(createPaseoApi(client), client);
   } finally {
     await client.close().catch(() => undefined);
   }

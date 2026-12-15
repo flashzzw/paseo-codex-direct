@@ -24,6 +24,8 @@ import {
   type Status,
 } from "../shared/contracts";
 
+vi.mock("./model-sync", () => ({ resolveModelSyncCatalog: async () => null }));
+
 type ConfigApi = PaseoApi["config"];
 type HookHandlers = {
   [Name in keyof PluginHooks]?: (payload: PluginHookPayload<Name>, context: PluginHookContext) => Promise<PluginHookResult<Name>>;

@@ -5,6 +5,12 @@ export const PROVIDER_ID = "codex-direct";
 export const PROVIDER_DESCRIPTION = "Managed by the Codex Direct plugin";
 export const MAX_MODELS = 1000;
 
+export const applyModelSyncCatalogRpc = defineRpc({
+  name: "codex-direct.apply-model-sync-catalog-v1",
+  input: z.object({}),
+  output: z.object({ changed: z.boolean() }),
+});
+
 export const CLOSED_INTERVAL_OPTIONS = [10, 15, 20, 30] as const;
 export const OPEN_STRATEGY_OPTIONS = ["30m", "60m", "120m", "hook_only"] as const;
 

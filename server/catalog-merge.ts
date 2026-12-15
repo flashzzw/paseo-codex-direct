@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { MAX_MODELS, modelIdSchema, type Model } from "../shared/contracts";
+import { MAX_MODELS, modelIdSchema, PROVIDER_ID, type Model } from "../shared/contracts";
 import type { ThinkingOptions } from "./thinking-options";
 
 export interface ProviderModelEntry {
@@ -144,13 +144,15 @@ export function resolveDefaultModelId(models: readonly Pick<ProviderModelEntry, 
   return models.find((model) => model.isDefault === true)?.id ?? models[0]?.id ?? null;
 }
 
-export function expectedCommandForModel(modelId: string | null | undefined): string[] {
-  return modelId ? ["codex", "-c", `model=${JSON.stringify(modelId)}`] : ["codex"];
+export function expectedCommandForModel(modelId: string | null | undefined, profileArgs: readonly string[] = []): string[] {
+  const command = ["codex", "-c", `model_provider=${JSON.stringify(PROVIDER_ID)}`, ...profileArgs];
+  return modelId ? [...command, "-c", `model=${JSON.stringify(modelId)}`] : command;
 }
 
 export function isAllowedProviderCommand(
   command: readonly string[] | undefined,
   allowedDefaultModelIds: readonly (string | null | undefined)[],
+  profileArgs?: readonly string[],
 ): boolean {
   if (!command) return false;
   const candidates = new Set<string>();
@@ -158,10 +160,10 @@ export function isAllowedProviderCommand(
     if (id) candidates.add(id);
   }
   if (candidates.size === 0) {
-    return deepEqual(command, ["codex"]);
+    return deepEqual(command, expectedCommandForModel(null, profileArgs));
   }
   for (const id of candidates) {
-    if (deepEqual(command, expectedCommandForModel(id))) {
+    if (deepEqual(command, expectedCommandForModel(id, profileArgs))) {
       return true;
     }
   }

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   PROVIDER_ID,
+  applyModelSyncCatalogRpc,
   fetchRpc,
   saveRpc,
   statusRpc,
@@ -11,6 +12,8 @@ import {
 } from "./shared/contracts";
 import { withLocalPaseo } from "./server/connection";
 import { DirectService } from "./server/service";
+import { CodexProfile } from "./server/profile";
+import { resolveModelSyncCatalog } from "./server/model-sync";
 import { FileStore } from "./server/store";
 
 export default function contribute(server: PluginServerContext) {
@@ -18,6 +21,8 @@ export default function contribute(server: PluginServerContext) {
   const service = new DirectService(
     new FileStore(join(home, "plugin-data", "codex-direct", "state.json")),
     {
+      profile: new CodexProfile(process.env.CODEX_HOME || join(homedir(), ".codex")),
+      resolveModels: (models) => resolveModelSyncCatalog(home, models),
       withBackgroundConfig: (work) => withLocalPaseo(home, (paseo) => work(paseo.config)),
       notify: (input) => server.notifications.send(input),
     },
@@ -26,6 +31,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(statusRpc, async (_input, { paseo }) => service.status(paseo.config));
   server.handle(saveRpc, async (input, { paseo }) => service.save(input, paseo.config));
   server.handle(fetchRpc, async (input, { paseo }) => service.fetch(input.revision, paseo.config));
+  server.handle(applyModelSyncCatalogRpc, async (_input, { paseo }) => ({ changed: await service.applyModelSyncCatalog(paseo.config) }));
   server.handle(updateAutoSyncRpc, async (input, { paseo }) => service.updateAutoSync(input, paseo.config));
   server.handle(statusSubscription, (_input, { paseo, push, signal }) => {
     service.subscribe(paseo.config, push, signal);

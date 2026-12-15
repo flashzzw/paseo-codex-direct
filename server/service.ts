@@ -40,6 +40,7 @@ import {
   type ScheduleDecision,
 } from "./scheduler";
 import type { State, Store } from "./store";
+import { PROFILE_API_KEY, type CodexProfile } from "./profile";
 import { readCodexThinkingOptions, type ThinkingOptions } from "./thinking-options";
 
 export type ConfigApi = PaseoApi["config"];
@@ -52,6 +53,8 @@ export type WithBackgroundConfigFn = <Result>(work: (config: ConfigApi) => Promi
 export type NotifyFn = (input: PluginNotificationSendInput) => Promise<unknown>;
 
 export interface DirectServiceOptions {
+  profile?: Pick<CodexProfile, "write"> & Partial<Pick<CodexProfile, "launchArgs">>;
+  resolveModels?: (models: readonly ProviderModelEntry[]) => Promise<ProviderModelEntry[] | null>;
   probe?: ProbeFn;
   readThinkingOptions?: () => Promise<ThinkingOptions>;
   withBackgroundConfig?: WithBackgroundConfigFn;
@@ -115,7 +118,7 @@ function toPublicModels(models: readonly Pick<ProviderModelEntry, "id" | "label"
   return models.map((model) => ({ id: model.id, label: model.label }));
 }
 
-function providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[] = []) {
+function providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[], profileArgs?: readonly string[]) {
   const effectiveModels = enabled ? models.map((model) => ({ ...model })) : [];
   const defaultModelId = enabled ? resolveDefaultModelId(effectiveModels) : null;
   return {
@@ -123,8 +126,8 @@ function providerConfig(state: State, enabled: boolean, models: readonly Provide
     label: "Codex · Direct",
     description: PROVIDER_DESCRIPTION,
     enabled,
-    command: expectedCommandForModel(defaultModelId),
-    env: { OPENAI_BASE_URL: state.baseUrl, OPENAI_API_KEY: state.apiKey },
+    command: expectedCommandForModel(defaultModelId, profileArgs),
+    env: { [PROFILE_API_KEY]: state.apiKey },
     models: effectiveModels,
     additionalModels: [],
   };
@@ -136,14 +139,20 @@ function matchesProviderConnection(provider: Provider | undefined, state: State)
     && provider.enabled !== false
     && provider.extends === "codex"
     && provider.description === PROVIDER_DESCRIPTION
-    && provider.env?.OPENAI_BASE_URL === state.baseUrl
-    && provider.env?.OPENAI_API_KEY === state.apiKey,
+    && provider.env?.[PROFILE_API_KEY] === state.apiKey,
   );
+}
+
+function matchesLegacyProviderConnection(provider: Provider | undefined, state: State): boolean {
+  return Boolean(provider?.enabled !== false && provider?.extends === "codex"
+    && provider.description === PROVIDER_DESCRIPTION
+    && provider.env?.OPENAI_BASE_URL === state.baseUrl && provider.env?.OPENAI_API_KEY === state.apiKey);
 }
 
 function inspectActiveProvider(
   provider: Provider | undefined,
   state: State,
+  profileArgs?: readonly string[],
 ): { valid: true; models: ProviderModelEntry[] } | { valid: false; models: [] } {
   if (!matchesProviderConnection(provider, state)) {
     return { valid: false, models: [] };
@@ -157,7 +166,7 @@ function inspectActiveProvider(
     state.models[0]?.id,
     state.publishedModels?.[0]?.id,
     state.publishedCommandModelId,
-  ]);
+  ], profileArgs);
   if (!allowedCommand) {
     return { valid: false, models: [] };
   }
@@ -236,6 +245,8 @@ export class DirectService {
   private readonly lifetime = new AbortController();
   private readonly subscribers = new Set<StatusSubscriber>();
   private readonly probe: ProbeFn;
+  private readonly profile?: DirectServiceOptions["profile"];
+  private readonly resolveModels?: DirectServiceOptions["resolveModels"];
   private readonly readThinkingOptions: () => Promise<ThinkingOptions>;
   private readonly withBackgroundConfig?: WithBackgroundConfigFn;
   private readonly notify?: NotifyFn;
@@ -256,6 +267,8 @@ export class DirectService {
   private lastAppliedFingerprint: string | undefined;
 
   constructor(private readonly store: Store, options: DirectServiceOptions = {}) {
+    this.profile = options.profile;
+    this.resolveModels = options.resolveModels;
     this.probe = options.probe ?? ((baseUrl, apiKey, probeOptions) => probeModels(baseUrl, apiKey, {
       ...probeOptions,
       now: options.now,
@@ -279,6 +292,9 @@ export class DirectService {
       try {
         const state = await this.store.read();
         this.reconcileSchedule(state);
+        if (state.phase === "available" && this.profile && this.withBackgroundConfig) {
+          await this.withConfig(undefined, (config) => this.publishCachedCatalog(state, config, false));
+        }
       } catch {
         // Ignore storage read failure at startup; RPC calls will surface it cleanly.
       }
@@ -481,7 +497,8 @@ export class DirectService {
     const nextModels = enabled
       ? (models ?? buildRemoteBaseModels(state.models, await this.readThinkingOptions()))
       : [];
-    const nextProvider = providerConfig(state, enabled, nextModels);
+    const nextProvider = this.providerConfig(state, enabled, nextModels);
+    if (enabled) await this.writeProfile(state, nextModels);
     try {
       await config.patch({ providers: { [PROVIDER_ID]: nextProvider } });
     } catch {
@@ -494,6 +511,60 @@ export class DirectService {
     if (!enabled) {
       this.lastAppliedFingerprint = undefined;
     }
+  }
+
+  private providerConfig(state: State, enabled: boolean, models: readonly ProviderModelEntry[]) {
+    return providerConfig(state, enabled, models, this.profile?.launchArgs?.(state.baseUrl));
+  }
+
+  private async writeProfile(state: State, models: readonly ProviderModelEntry[]): Promise<void> {
+    if (!this.profile) return;
+    try {
+      await this.profile.write(state.baseUrl, models);
+    } catch (error) {
+      const message = error instanceof Error && error.message.includes("已存在且由用户管理")
+        ? error.message
+        : "无法写入 Codex Direct 的独立 Profile 或模型目录，请检查文件权限与格式。";
+      throw new ConfigError(message);
+    }
+  }
+
+  private async resolveEffectiveModels(baseline: readonly ProviderModelEntry[]): Promise<ProviderModelEntry[] | null> {
+    let resolved: ProviderModelEntry[] | null;
+    try {
+      resolved = await this.resolveModels?.(baseline) ?? null;
+    } catch {
+      throw new ConfigError("无法从 Model Sync 读取模型目录，请检查插件状态和模型设置后重试。");
+    }
+    if (resolved?.length === 0) {
+      throw new ConfigError("Model Sync 的规则隐藏了所有模型，请保留至少一个模型。");
+    }
+    return resolved;
+  }
+
+  private async publishCachedCatalog(state: State, config: ConfigApi, requireModelSync: boolean): Promise<boolean> {
+    const current = await this.readProvider(config);
+    if (!matchesProviderConnection(current, state) && !matchesLegacyProviderConnection(current, state)) return false;
+    const baseline = state.publishedModels ?? buildRemoteBaseModels(state.models, await this.readThinkingOptions());
+    const resolved = await this.resolveEffectiveModels(baseline);
+    if (requireModelSync && !resolved) throw new ConfigError("Model Sync 的模型目录接口不可用。");
+    const existing = extractEffectiveProviderModels(current);
+    const models = resolved ?? (existing.ok && existing.models.length ? existing.models : baseline);
+    const expected = this.providerConfig(state, true, models);
+    if (matchesAppliedProvider(current, state, expected)) {
+      await this.writeProfile(state, models);
+      return false;
+    }
+    await this.apply(config, state, true, models);
+    this.notifySubscribers();
+    return true;
+  }
+
+  applyModelSyncCatalog(config: ConfigApi): Promise<boolean> {
+    return this.queue(async () => {
+      const state = await this.readState();
+      return state.phase === "available" && this.publishCachedCatalog(state, config, true);
+    });
   }
 
   private async withConfig<Result>(
@@ -527,7 +598,7 @@ export class DirectService {
   private async statusFromSyncingSnapshot(snapshot: State, config: ConfigApi): Promise<Status> {
     if (snapshot.phase === "available") {
       try {
-        const inspection = inspectActiveProvider(await this.readProvider(config), snapshot);
+        const inspection = inspectActiveProvider(await this.readProvider(config), snapshot, this.profile?.launchArgs?.(snapshot.baseUrl));
         if (inspection.valid) {
           const visibleState: State = { ...snapshot, models: toPublicModels(inspection.models) };
           return publicStatus(visibleState, this.computeRuntimeView(snapshot, true));
@@ -552,7 +623,7 @@ export class DirectService {
     }
     if (state.phase === "available") {
       try {
-        const inspection = inspectActiveProvider(await this.readProvider(config), state);
+        const inspection = inspectActiveProvider(await this.readProvider(config), state, this.profile?.launchArgs?.(state.baseUrl));
         if (!inspection.valid) {
           const drifted: State = {
             ...state,
@@ -910,8 +981,10 @@ export class DirectService {
               throw new ConfigError("codex-direct 已被其他配置占用，插件不会覆盖它。", "PROVIDER_CONFLICT");
             }
 
-            let mergedModels: ProviderModelEntry[] = nextBase;
-            if (initial.phase === "available" && matchesProviderConnection(current, initial)) {
+            const resolved = await this.resolveEffectiveModels(nextBase);
+            let mergedModels: ProviderModelEntry[] = resolved ?? nextBase;
+            if (!resolved && initial.phase === "available" &&
+              (matchesProviderConnection(current, initial) || matchesLegacyProviderConnection(current, initial))) {
               const extracted = extractEffectiveProviderModels(current);
               if (extracted.ok && extracted.models.length > 0) {
                 const { previousBase, previousBaseHasThinking } = previousRemoteBaseline(initial);
@@ -924,7 +997,7 @@ export class DirectService {
               }
             }
 
-            const nextProvider = providerConfig(next, true, mergedModels);
+            const nextProvider = this.providerConfig(next, true, mergedModels);
             visibleModels = toPublicModels(nextProvider.models);
             next.publishedCommandModelId = resolveDefaultModelId(nextProvider.models);
             if (source !== "manual" && initial.phase === "available" && matchesAppliedProvider(current, next, nextProvider)) {

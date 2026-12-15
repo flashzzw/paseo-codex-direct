@@ -38,6 +38,8 @@ function openResult(models: Model[] = [{ id: "test-model", label: "test-model" }
 function fixture(options: {
   probe?: DirectServiceOptions["probe"];
   readThinkingOptions?: DirectServiceOptions["readThinkingOptions"];
+  profile?: DirectServiceOptions["profile"];
+  resolveModels?: DirectServiceOptions["resolveModels"];
   nowMs?: number;
 } = {}) {
   let currentNowMs = options.nowMs ?? new Date(2026, 11, 6, 14, 0, 0).getTime();
@@ -67,6 +69,8 @@ function fixture(options: {
 
   const service = new DirectService(store, {
     probe,
+    profile: options.profile,
+    resolveModels: options.resolveModels,
     readThinkingOptions: options.readThinkingOptions ?? (async () => new Map()),
     withBackgroundConfig,
     notify,
@@ -95,6 +99,32 @@ function fixture(options: {
   };
 }
 
+it("publishes Model Sync edits from the saved upstream catalog and retains them after reconnect", async () => {
+  const upstream = [{ id: "listed", label: "Listed" }];
+  const manual = { id: "unlisted", label: "Unlisted", isDefault: true };
+  const outcomes: ProbeResult[] = [openResult(upstream), { kind: "auth_error", statusCode: 401, message: "closed" }, openResult(upstream)];
+  let transform = (models: readonly { id: string; label: string }[]) => [...models];
+  const writeProfile = vi.fn(async () => undefined);
+  const setup = fixture({
+    probe: async () => outcomes.shift() ?? openResult(upstream),
+    profile: { write: writeProfile },
+    resolveModels: async (models) => transform(models),
+  });
+  const saved = await setup.save();
+  await setup.service.fetch(saved.revision, setup.config);
+  transform = () => [manual];
+  expect(await setup.service.applyModelSyncCatalog(setup.config)).toBe(true);
+  expect(writeProfile).toHaveBeenLastCalledWith("https://supplier.example/v1", [manual]);
+  expect((await setup.service.status(setup.config)).models.map(({ id }) => id)).toEqual(["unlisted"]);
+  const down = await setup.service.fetch(saved.revision, setup.config);
+  expect(down.phase).toBe("unavailable");
+  const up = await setup.service.fetch(down.revision, setup.config);
+  expect(up.models.map(({ id }) => id)).toEqual(["unlisted"]);
+  transform = (models) => [...models];
+  expect(await setup.service.applyModelSyncCatalog(setup.config)).toBe(true);
+  expect((await setup.service.status(setup.config)).models.map(({ id }) => id)).toEqual(["listed"]);
+});
+
 describe("direct endpoint lifecycle", () => {
   it("does not contact the supplier until explicitly requested and never returns the secret", async () => {
     const setup = fixture();
@@ -115,8 +145,8 @@ describe("direct endpoint lifecycle", () => {
     expect(setup.probe).toHaveBeenCalledExactlyOnceWith("https://supplier.example/v1", "private-test-key", expect.anything());
     expect(setup.providers[PROVIDER_ID]).toMatchObject({
       extends: "codex", enabled: true, description: PROVIDER_DESCRIPTION,
-      env: { OPENAI_BASE_URL: "https://supplier.example/v1", OPENAI_API_KEY: "private-test-key" },
-      command: ["codex", "-c", 'model="test-model"'],
+      env: { CODEX_DIRECT_API_KEY: "private-test-key" },
+      command: ["codex", "-c", 'model_provider="codex-direct"', "-c", 'model="test-model"'],
       models: [{ id: "test-model", label: "test-model", isDefault: true }], additionalModels: [],
     });
     await expect(setup.service.assertAvailable(setup.config, "test-model")).resolves.toBeUndefined();
@@ -289,7 +319,7 @@ describe("direct endpoint lifecycle", () => {
     const available = await setup.service.fetch(saved.revision, setup.config);
     const baseUrl = "https://supplier.example/v1/";
     await setup.store.write({ ...setup.state(), baseUrl });
-    setup.providers[PROVIDER_ID]!.env = { OPENAI_BASE_URL: baseUrl, OPENAI_API_KEY: setup.state().apiKey };
+    setup.providers[PROVIDER_ID]!.env = { CODEX_DIRECT_API_KEY: setup.state().apiKey };
     setup.patch.mockClear();
     vi.mocked(setup.store.write).mockClear();
 
@@ -397,7 +427,7 @@ describe("direct endpoint lifecycle", () => {
       { id: "custom-gpt", label: "Custom GPT" },
       { id: "remote-c", label: "remote-c" },
     ]);
-    expect(setup.providers[PROVIDER_ID]?.command).toEqual(["codex", "-c", 'model="custom-gpt"']);
+    expect(setup.providers[PROVIDER_ID]?.command).toEqual(["codex", "-c", 'model_provider="codex-direct"', "-c", 'model="custom-gpt"']);
     expect(setup.providers[PROVIDER_ID]?.models).toEqual([
       {
         id: "remote-a",
